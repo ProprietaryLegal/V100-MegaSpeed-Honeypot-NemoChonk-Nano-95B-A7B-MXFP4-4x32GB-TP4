@@ -42,7 +42,7 @@ curl http://127.0.0.1:18047/v1/chat/completions -H 'Content-Type: application/js
 - **Exchanges store straight into the place where the other card needs the data**, without a staging buffer.
 - **Words at a temperature above 0 are drawn on the cards.** The law of the answer is the model's own.
 
-[docs/kernels.md](docs/kernels.md) has all of them with their gains, and the ones that did not work. On the way we found that an exchange of 1CatRT could deliver wrong bytes. That is mended here and reported to 1CatAI.
+[docs/kernels.md](docs/kernels.md) has all of them with their gains, and the ones that did not work. On the way we found that an exchange of 1CatRT could deliver wrong bytes. That is mended here and [reported to 1CatAI](https://github.com/1CatAI/1CatRT/issues/2291).
 
 ## Measurements
 

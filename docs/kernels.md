@@ -32,8 +32,8 @@ A chunk is 4,096 prompt tokens. A round is one step of writing: three drafts and
 
 ## Mended
 
-- **The all-to-all exchange could deliver wrong bytes.** It works in turns of 4 MB a neighbour through two slots. A short last turn was packed more tightly in its slot, and an early block could write over bytes that a late block of another card had still to read. One prompt chunk of this model takes three turns. `csrc/sm70/tests/test_all_to_all_turns.cu` keeps one card busy and shows it: 854,016 wrong words in 72 exchanges before, none after. The same code is in v2.1.0. Reported to 1CatAI.
-- **Two halves of a block used different barriers** in the prompt expert kernel when a tile had an odd number of row groups. The results were right on our cards; the CUDA rules do not promise it. One set of barriers now. Reported as well.
+- **The all-to-all exchange could deliver wrong bytes.** It works in turns of 4 MB a neighbour through two slots. A short last turn was packed more tightly in its slot, and an early block could write over bytes that a late block of another card had still to read. One prompt chunk of this model takes three turns. `csrc/sm70/tests/test_all_to_all_turns.cu` keeps one card busy and shows it: 854,016 wrong words in 72 exchanges before, none after. The same code is in v2.1.0. [Reported to 1CatAI](https://github.com/1CatAI/1CatRT/issues/2291).
+- **Two halves of a block used different barriers** in the prompt expert kernel when a tile had an odd number of row groups. The results were right on our cards; the CUDA rules do not promise it. One set of barriers now. [Reported as well](https://github.com/1CatAI/1CatRT/issues/2292).
 
 ## Built, measured and left off
 
