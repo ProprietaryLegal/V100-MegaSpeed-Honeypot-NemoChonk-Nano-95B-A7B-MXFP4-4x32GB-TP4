@@ -1,0 +1,22 @@
+# Our kernels, as the measured build runs them. scripts/start.sh reads this file. Take a line out and the engine uses 1Cat's own path.
+# What each one does, where it lies and what it gained: docs/kernels.md.
+# Reading a prompt
+ONECAT_M5_OWN_COLS=1      latent sum of a chunk: each card keeps only its own columns
+ONECAT_M5_PEXP=1          routed experts: one scale per block of weights, unpacked in pairs
+ONECAT_M5_XPP=1           routed experts: one activation load feeds two strips
+ONECAT_M5_EXPERTS=1       routed experts: both multiplies of an expert in one block (65 to 4,096 rows, instead of the two above)
+ONECAT_M5_ROW_FFN=1       router, experts and shared expert of a chunk by row quarters
+ONECAT_M5_ROW_MIX=1       mixers and dense layers of a chunk by row quarters
+ONECAT_M5_ROW_BESIDE=1    routed experts of a chunk run beside the mixer of their block
+ONECAT_M5_WIDE=1          the residual goes straight into the other cards' streams
+ONECAT_M5_GDPP=1          state layers: the recurrence as a pipeline over heads (300, 1,024 and 4,096 rows)
+ONECAT_M5_RECUR=1         the same pipeline for every length from 65 to 4,096 rows
+ONECAT_M5_PATT_SHARE=1    sparse attention: two neighbouring rows share their reads
+ONECAT_M5_PATTN=1         sparse attention: queries and results go straight over the links
+# Writing
+ONECAT_M5_MOE_BESIDE=1    routed experts of a round run beside the mixer
+ONECAT_M5_STATE_ONE=1     a state layer in one launch
+ONECAT_M5_ATTN_SLIM=1     an attention layer in fewer, smaller programs
+ONECAT_M5_SLIM_PUSH=1     small programs for the residual and the expert sum
+ONECAT_M5_DRAFT_HEAD=1    the drafter ranks words with a small table, made by scripts/start.sh from the model
+ONECAT_M5_SAMPLED=1       at a temperature above 0 drafts and words are drawn on the cards (needs the line above)

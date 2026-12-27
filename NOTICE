@@ -1,0 +1,16 @@
+V100 Mega Speed Honeypot, NemoChonk-Nano 95B on four Tesla V100
+Changes, scripts and documentation Copyright (c) 2026 Proprietary Legal Intelligence LLC
+
+The folder engine/ is 1CatRT, Copyright (c) 2025-2026 1CatAI and contributors, at commit
+dda0dd0ef416697d28b19a355f2cc60cf89420aa, with our changes. 1CatRT is distributed under the
+MIT + NO CLAUDE License (MITNC-1.0). This whole repository is distributed under the same terms,
+see LICENSE, and stays subject to its Section 2.
+
+Material of third parties inside 1CatRT keeps its own notices and terms: see engine/NOTICE and
+engine/LICENSES.
+
+The model is not part of this repository. scripts/model.sh fetches it from Mistral AI's page; it is
+under the Mistral 5 Ecosystem Open Weight License. One small file here was computed from the
+model's weights and stays under that license too: config/draft-head-768.f16, a table of 768
+directions with which the drafter ranks words. The prompts it was fitted on are in
+config/draft-head-prompts.txt.
