@@ -142,7 +142,266 @@ impl Default for EngineConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KernelSelection {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slim_attention: bool,
+    pub gemm: String,
+    pub attention: String,
+    pub moe: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mxfp4_shared_scale: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mxfp4_xpp: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mxfp4_experts: bool,
+    pub ssm: String,
+    #[serde(default)]
+    pub gdp_single: bool,
+    pub kv_codec: String,
+    pub comm: String,
+    pub sampler: String,
+}
+
+fn parse_gdpp(value: Option<&std::ffi::OsStr>) -> Result<bool, &'static str> {
+    match value {
+        None => Ok(false),
+        Some(v) if v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        _ => Err("ONECAT_M5_GDPP must be 0 or 1"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GdpPrompt {
+    Standard,
+    Gdpp,
+    Recur,
+}
+
+impl GdpPrompt {
+    fn parse(
+        gdpp: Option<&std::ffi::OsStr>,
+        recur: Option<&std::ffi::OsStr>,
+    ) -> Result<Self, &'static str> {
+        let base = if parse_gdpp(gdpp)? {
+            Self::Gdpp
+        } else {
+            Self::Standard
+        };
+        match recur {
+            Some(v) if v == "1" => Ok(Self::Recur),
+            None => Ok(base),
+            Some(v) if v == "0" => Ok(base),
+            _ => Err("ONECAT_M5_RECUR must be 0 or 1"),
+        }
+    }
+
+    /// Split-save can turn one prompt into two different lengths.
+    pub fn for_step(self, rows: i32, sequences: i32, snapshots: bool) -> Self {
+        match (self, rows, sequences, snapshots) {
+            (Self::Recur, 65..=4096, 1, false) => Self::Recur,
+            (Self::Gdpp, 300 | 1024 | 4096, 1, false) => Self::Gdpp,
+            _ => Self::Standard,
+        }
+    }
+}
+
+impl crate::SM70ExecutionPlan {
+    /// Resolve both prompt opt-ins once for all Mistral 5 ranks.
+    pub fn gdp_prompt(&self) -> anyhow::Result<GdpPrompt> {
+        static PATH: std::sync::OnceLock<Result<GdpPrompt, &'static str>> =
+            std::sync::OnceLock::new();
+        let path = PATH
+            .get_or_init(|| {
+                GdpPrompt::parse(
+                    std::env::var_os("ONECAT_M5_GDPP").as_deref(),
+                    std::env::var_os("ONECAT_M5_RECUR").as_deref(),
+                )
+            })
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            path == GdpPrompt::Standard || (self.sm_version == "SM70" && self.tp_size == 4),
+            "ONECAT_M5_GDPP and ONECAT_M5_RECUR require SM70 TP4"
+        );
+        Ok(path)
+    }
+}
+
+fn parse_moe_beside(value: Option<&str>) -> anyhow::Result<bool> {
+    match value {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(v) => anyhow::bail!("ONECAT_M5_MOE_BESIDE must be 0 or 1, got {v:?}"),
+    }
+}
+
+fn parse_peer_prompt(value: Option<&std::ffi::OsStr>) -> Result<bool, &'static str> {
+    match value {
+        None => Ok(false),
+        Some(v) if v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        Some(_) => Err("ONECAT_M5_PATTN must be 0 or 1"),
+    }
+}
+
+impl crate::SM70ExecutionPlan {
+    pub fn peer_prompt(&self) -> anyhow::Result<bool> {
+        static ENABLED: std::sync::OnceLock<Result<bool, &'static str>> =
+            std::sync::OnceLock::new();
+        let enabled = ENABLED
+            .get_or_init(|| parse_peer_prompt(std::env::var_os("ONECAT_M5_PATTN").as_deref()))
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            !enabled
+                || (self.sm_version == "SM70"
+                    && self.tp_size == 4
+                    && self.dcp_size == 4
+                    && self.block_size == 16),
+            "ONECAT_M5_PATTN=1 requires SM70 TP4 DCP4 and 16-token pages"
+        );
+        Ok(enabled)
+    }
+
+    /// Resolve the prompt-only opt-in when creating the Mistral 5 ranks.
+    pub fn share_prompt_picks(&self) -> anyhow::Result<bool> {
+        static SWITCH: std::sync::OnceLock<Result<bool, &'static str>> = std::sync::OnceLock::new();
+        let enabled = *SWITCH
+            .get_or_init(
+                || match std::env::var_os("ONECAT_M5_PATT_SHARE").as_deref() {
+                    None => Ok(false),
+                    Some(v) if v == "0" => Ok(false),
+                    Some(v) if v == "1" => Ok(true),
+                    Some(_) => Err("ONECAT_M5_PATT_SHARE must be 0 or 1"),
+                },
+            )
+            .as_ref()
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            !enabled
+                || (self.sm_version == "SM70"
+                    && self.tp_size == 4
+                    && self.dcp_size == 4
+                    && self.block_size == 16),
+            "ONECAT_M5_PATT_SHARE=1 requires SM70 TP4 DCP4 and 16-token pages"
+        );
+        Ok(enabled)
+    }
+}
+
+fn parse_slim_attention(value: Option<&std::ffi::OsStr>) -> Result<bool, &'static str> {
+    match value {
+        None => Ok(false),
+        Some(v) if v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        _ => Err("ONECAT_M5_ATTN_SLIM must be 0 or 1"),
+    }
+}
+
 impl EngineConfig {
+    /// Resolve the experimental Mistral 5 schedule once, before creating ranks.
+    pub(crate) fn moe_beside(&self) -> anyhow::Result<bool> {
+        let enabled = match std::env::var("ONECAT_M5_MOE_BESIDE") {
+            Ok(v) => parse_moe_beside(Some(&v))?,
+            Err(std::env::VarError::NotPresent) => parse_moe_beside(None)?,
+            Err(e) => return Err(e.into()),
+        };
+        anyhow::ensure!(
+            !enabled || self.tp_size == 4,
+            "ONECAT_M5_MOE_BESIDE=1 requires TP4"
+        );
+        Ok(enabled)
+    }
+
+    /// Resolve once for all ranks, before weight loading or graph capture.
+    pub(crate) fn mxfp4_shared_scale() -> anyhow::Result<bool> {
+        static ENABLED: std::sync::OnceLock<Result<bool, &'static str>> =
+            std::sync::OnceLock::new();
+        ENABLED
+            .get_or_init(|| match std::env::var("ONECAT_M5_PEXP").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("0") => Ok(false),
+                Ok("1") => Ok(true),
+                _ => Err("ONECAT_M5_PEXP must be 0 or 1"),
+            })
+            .map_err(anyhow::Error::msg)
+    }
+
+    /// The one shape the prompt expert kernels of XPP and EXPERTS are built for.
+    fn mxfp4_tp4_experts(&self, arch: &str, model: &crate::ModelConfig) -> bool {
+        arch == "sm70"
+            && model.family == crate::ModelFamily::Mistral5
+            && model.quant_scheme == crate::QuantScheme::Mxfp4
+            && self.tp_size == 4
+            && (model.moe_latent_dim, model.moe_intermediate_size) == (768, 4096)
+            && (model.num_experts_per_tok, model.num_experts) == (10, 512)
+    }
+
+    /// Both multiplies of a routed expert in one block, for prompt chunks.
+    pub(crate) fn mxfp4_experts(
+        &self,
+        arch: &str,
+        model: &crate::ModelConfig,
+    ) -> anyhow::Result<bool> {
+        if !self.mxfp4_tp4_experts(arch, model) {
+            return Ok(false);
+        }
+        static VALUE: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+        match VALUE
+            .get_or_init(|| std::env::var_os("ONECAT_M5_EXPERTS"))
+            .as_deref()
+        {
+            None => Ok(false),
+            Some(v) if v == "0" => Ok(false),
+            Some(v) if v == "1" => Ok(true),
+            _ => anyhow::bail!("ONECAT_M5_EXPERTS must be 0 or 1"),
+        }
+    }
+
+    pub(crate) fn mxfp4_xpp(&self, arch: &str, model: &crate::ModelConfig) -> anyhow::Result<bool> {
+        if !self.mxfp4_tp4_experts(arch, model) {
+            return Ok(false);
+        }
+        static VALUE: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+        match VALUE
+            .get_or_init(|| std::env::var_os("ONECAT_M5_XPP"))
+            .as_deref()
+        {
+            None => Ok(false),
+            Some(v) if v == "0" => Ok(false),
+            Some(v) if v == "1" => Ok(true),
+            _ => anyhow::bail!("ONECAT_M5_XPP must be 0 or 1"),
+        }
+    }
+
+    /// Resolve the opt-in once, when making the Mistral 5 execution plan.
+    pub(crate) fn gdp_single(&self, arch: Option<crate::ArchBackend>) -> anyhow::Result<bool> {
+        use std::sync::OnceLock;
+        static SWITCH: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+        let value = SWITCH.get_or_init(|| std::env::var_os("ONECAT_M5_STATE_ONE"));
+        match value {
+            None => Ok(false),
+            Some(v) if v == "0" => Ok(false),
+            Some(v) if v == "1" => {
+                anyhow::ensure!(
+                    self.tp_size == 4 && arch == Some(crate::ArchBackend::Sm70),
+                    "ONECAT_M5_STATE_ONE=1 requires TP4 on Volta"
+                );
+                Ok(true)
+            }
+            Some(_) => anyhow::bail!("ONECAT_M5_STATE_ONE must be 0 or 1"),
+        }
+    }
+
+    pub(crate) fn slim_attention(&self) -> anyhow::Result<bool> {
+        static SWITCH: std::sync::OnceLock<Result<bool, &'static str>> = std::sync::OnceLock::new();
+        let enabled = SWITCH.get_or_init(|| {
+            parse_slim_attention(std::env::var_os("ONECAT_M5_ATTN_SLIM").as_deref())
+        });
+        enabled
+            .map(|on| on && self.tp_size == 4)
+            .map_err(anyhow::Error::msg)
+    }
+
     pub fn world_size(&self) -> usize {
         self.tp_size * self.pp_size
     }
@@ -171,6 +430,33 @@ impl EngineConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beside_is_opt_in_and_rejects_unknown_values() {
+        assert!(!parse_moe_beside(None).unwrap());
+        assert!(!parse_moe_beside(Some("0")).unwrap());
+        assert!(parse_moe_beside(Some("1")).unwrap());
+        assert!(parse_moe_beside(Some("")).is_err());
+        assert!(parse_moe_beside(Some("2")).is_err());
+    }
+
+    #[test]
+    fn peer_prompt_is_opt_in() {
+        assert_eq!(parse_peer_prompt(None), Ok(false));
+        assert_eq!(parse_peer_prompt(Some("0".as_ref())), Ok(false));
+        assert_eq!(parse_peer_prompt(Some("1".as_ref())), Ok(true));
+        assert!(parse_peer_prompt(Some("".as_ref())).is_err());
+        assert!(parse_peer_prompt(Some("2".as_ref())).is_err());
+    }
+
+    #[test]
+    fn attention_slim_is_opt_in() {
+        assert_eq!(parse_slim_attention(None), Ok(false));
+        assert_eq!(parse_slim_attention(Some("0".as_ref())), Ok(false));
+        assert_eq!(parse_slim_attention(Some("1".as_ref())), Ok(true));
+        assert!(parse_slim_attention(Some("".as_ref())).is_err());
+        assert!(parse_slim_attention(Some("2".as_ref())).is_err());
+    }
 
     #[test]
     fn kv_codec_parsing_and_geometry_invariants() {
@@ -225,6 +511,42 @@ mod tests {
             KvCodecKind::Nvfp4Planar.to_ffi(),
             OnecatKvCodec::ONECAT_KV_NVFP4_PLANAR
         );
+    }
+
+    #[test]
+    fn gdpp_requires_explicit_opt_in() {
+        use std::ffi::OsStr;
+        assert_eq!(super::parse_gdpp(None), Ok(false));
+        assert_eq!(super::parse_gdpp(Some(OsStr::new("0"))), Ok(false));
+        assert_eq!(super::parse_gdpp(Some(OsStr::new("1"))), Ok(true));
+        assert!(super::parse_gdpp(Some(OsStr::new("true"))).is_err());
+    }
+
+    #[test]
+    fn recur_only_serves_one_prompt_without_snapshots() {
+        use super::GdpPrompt::{self, Gdpp, Recur, Standard};
+        use std::ffi::OsStr;
+        let on = Some(OsStr::new("1"));
+        let off = Some(OsStr::new("0"));
+        let invalid = Some(OsStr::new("true"));
+        assert_eq!(GdpPrompt::parse(None, None), Ok(Standard));
+        assert_eq!(GdpPrompt::parse(off, off), Ok(Standard));
+        assert_eq!(GdpPrompt::parse(on, off), Ok(Gdpp));
+        assert_eq!(GdpPrompt::parse(on, None), Ok(Gdpp));
+        assert_eq!(GdpPrompt::parse(None, on), Ok(Recur));
+        assert_eq!(GdpPrompt::parse(on, on), Ok(Recur));
+        assert!(GdpPrompt::parse(on, invalid).is_err());
+        assert!(GdpPrompt::parse(invalid, on).is_err());
+        for n in 0..=4097 {
+            assert_eq!(Standard.for_step(n, 1, false), Standard);
+            assert_eq!(Recur.for_step(n, 2, false), Standard);
+            assert_eq!(Recur.for_step(n, 1, true), Standard);
+            assert_eq!(Recur.for_step(n, 1, false) == Recur, n > 64 && n < 4097);
+            assert_eq!(
+                Gdpp.for_step(n, 1, false) == Gdpp,
+                [300, 1024, 4096].contains(&n)
+            );
+        }
     }
 
     #[test]

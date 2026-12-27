@@ -40,14 +40,21 @@ pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
 pub use recipe::{AttentionKind, MacroBlockDesc, ModelRecipe, ResidualKind, SpecDraftKind};
 pub use runner_io::{
-    DraftSamplingSpec, DraftTopKDist, GraphCaptureDims, LoraAdapterSummary, MtpRoundInput,
-    MtpSyncInput, PrefillLaneChunkInput, PrefillLaneRunner, StepInput, VisionStepInput,
+    CardRound, DraftSamplingSpec, DraftTopKDist, GraphCaptureDims, LoraAdapterSummary,
+    MtpRoundInput, MtpSyncInput, PrefillLaneChunkInput, PrefillLaneRunner, StepInput,
+    VisionStepInput,
 };
 
 /// CUDA Graph bucket key bases for MTP draft, target verify, and MTP post-verify sync.
 pub const MTP_DRAFT_GRAPH_BASE: u64 = 0x10000;
 pub const MTP_VERIFY_GRAPH_BASE: u64 = 0x20000;
 pub const MTP_SYNC_GRAPH_BASE: u64 = 0x30000;
+/// The draft and sync graphs of rounds that draw with shared noise. Their target verify is the greedy round's.
+pub const MTP_NOISE_DRAFT_GRAPH_BASE: u64 = 0x40000;
+pub const MTP_NOISE_SYNC_GRAPH_BASE: u64 = 0x50000;
+
+/// What one sequence asks of a shared-noise round. `seed` is the request's own: the place goes into the noise.
+pub use onecat_ops::OnecatSharedNoiseSeq as SharedNoiseSpec;
 
 /// Two-dimensional CUDA Graph cache key for `(bucket_size, k)` speculative tiers.
 /// Keeps `base + bucket_size` for `k == max_k` and separates secondary tiers `k < max_k`
@@ -285,6 +292,20 @@ pub trait ModelRunner: Send {
     /// `forward_mtp_*_prepared` calls during multi-tier CUDA Graph warmup.
     fn set_mtp_capture_width(&mut self, _k: usize) {}
 
+    /// Whether this runner takes sampled rounds through [`Self::execute_mtp_round_shared_noise`].
+    /// The same on every rank, and fixed once warmup is over.
+    fn has_shared_noise(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Self::execute_mtp_round_shared_noise`] can take a round of these sequences; else it is the host's.
+    fn takes_sampled_round(&self, _seqs: &[SharedNoiseSpec]) -> bool {
+        true
+    }
+
+    /// Makes the next `*_mtp_{draft,sync}_*` captures those of shared-noise rounds, or of greedy ones again.
+    fn set_mtp_capture_shared_noise(&mut self, _on: bool) {}
+
     fn prepare_mtp_draft_capture(
         &mut self,
         _sess: &Session,
@@ -380,6 +401,22 @@ pub trait ModelRunner: Send {
         bail!("MTP speculative round not supported by this model runner")
     }
 
+    /// [`Self::execute_mtp_round`] with every token, drafts and target alike, drawn with shared noise by `seqs`.
+    /// A draft counts as accepted when it equals the target's token, as in a greedy round.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_mtp_round_shared_noise(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        _graph_cache: &GraphCache,
+        _round: &MtpRoundInput,
+        _seqs: &[SharedNoiseSpec],
+        _bucket_size: Option<usize>,
+        _stream: OnecatStream,
+    ) -> Result<CardRound> {
+        bail!("shared-noise round not supported by this model runner")
+    }
+
     /// Runs post-verify MTP Sync (`B*(K+1)` tokens) to overwrite MTP KV slots with true target
     /// hidden states and save the next round's `(m_{L'}, draft_0)` asynchronously on `stream`.
     fn execute_mtp_sync(
@@ -398,6 +435,20 @@ pub trait ModelRunner: Send {
     /// acceptance commit and can be piggybacked onto the next `WorkerCmd::MtpRound`.
     fn mtp_sync_launched_in_round(&self) -> bool {
         false
+    }
+
+    /// Runs the post-verify sync of a sampled round as soon as this rank knows the verdict, so the
+    /// coordinator's own sync for that round has nothing left to do. A runner without support does
+    /// nothing here and syncs on the coordinator's word.
+    fn launch_mtp_sync_in_round(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        _graph_cache: &GraphCache,
+        _sync: &MtpSyncInput,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// Consumes the sparse draft distribution `q` recorded during the immediately preceding

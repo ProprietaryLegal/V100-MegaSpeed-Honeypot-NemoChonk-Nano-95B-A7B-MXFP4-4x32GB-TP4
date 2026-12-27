@@ -206,6 +206,444 @@ __launch_bounds__(512, 1) void p2p_prefill_push_rs_rms_norm_ag_fp16_kernel(
   p2p_commit_generation(tbl, gen);
 }
 
+// ---- Kernel 6d: as 6c without a residual, for a caller that needs only its own
+// 1/WORLD_SIZE of the columns of every row (Mistral 5: the latent sum of a prompt
+// chunk goes into a row-sharded up-projection). Each normalized row is written once:
+// a quarter stays, a quarter goes to each peer, straight into the compact
+// [num_tokens, out_stride] output. hidden_inout is scratch afterwards. ----
+template <int WORLD_SIZE>
+__global__
+__launch_bounds__(512, 1) void p2p_prefill_push_rs_rms_norm_own_cols_fp16_kernel(
+    const P2PDevTable* __restrict__ tbl, __half* __restrict__ hidden_inout,
+    __half* __restrict__ out_local, int32_t out_stride,
+    const __half* __restrict__ norm_weight, float eps, int32_t num_tokens,
+    int32_t hidden_size, int self) {
+  static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4,
+                "prefill push RS+Norm+AG supports WORLD_SIZE 2 or 4");
+  const int vec_h = hidden_size >> 3;
+  const int vec_l = vec_h / WORLD_SIZE;      // columns one rank keeps, in uint4
+  const int out_vec = out_stride >> 3;
+  const int total_tpr = num_tokens / WORLD_SIZE;
+  const int max_tpr_chunk = static_cast<int>(
+      (kStageSlotBytes / sizeof(uint4)) /
+      (static_cast<size_t>(WORLD_SIZE - 1) * static_cast<size_t>(vec_h)));
+
+  uint4* hidden_v = reinterpret_cast<uint4*>(hidden_inout);
+  uint4* out_v = reinterpret_cast<uint4*>(out_local);
+  const uint4* weight_v = reinterpret_cast<const uint4*>(norm_weight);
+
+  // Cache norm weights in registers (up to 2 uint4/thread covers H <= 8192).
+  uint4 reg_w0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 reg_w1 = make_uint4(0u, 0u, 0u, 0u);
+  if (static_cast<int>(threadIdx.x) < vec_h) {
+    reg_w0 = __ldg(weight_v + threadIdx.x);
+  }
+  if (static_cast<int>(threadIdx.x + blockDim.x) < vec_h) {
+    reg_w1 = __ldg(weight_v + threadIdx.x + blockDim.x);
+  }
+
+  uint32_t gen = ld_global_cv_u32(tbl->local_gen);
+  const size_t shard_u4 =
+      static_cast<size_t>(max_tpr_chunk) * static_cast<size_t>(vec_h);
+
+  for (int base_lrow = 0; base_lrow < total_tpr; base_lrow += max_tpr_chunk) {
+    ++gen;
+    const uint32_t slot = gen & 1u;
+    const int cur_tpr = ((total_tpr - base_lrow) < max_tpr_chunk)
+                            ? (total_tpr - base_lrow)
+                            : max_tpr_chunk;
+
+    // Phase 1: PUSH each peer's owned rows directly into peer's stage_in[slot].
+    for (int lrow = static_cast<int>(blockIdx.x); lrow < cur_tpr;
+         lrow += static_cast<int>(gridDim.x)) {
+#pragma unroll
+      for (int s = 1; s < WORLD_SIZE; ++s) {
+        const int peer = (self + s) & (WORLD_SIZE - 1);
+        const int p_slot = (self < peer) ? self : (self - 1);
+        const size_t src_row =
+            static_cast<size_t>(peer * total_tpr + base_lrow + lrow) *
+            static_cast<size_t>(vec_h);
+        const size_t dst_row =
+            static_cast<size_t>(p_slot) * shard_u4 +
+            static_cast<size_t>(lrow) * static_cast<size_t>(vec_h);
+        uint4* peer_in = reinterpret_cast<uint4*>(tbl->stage_in[slot][peer]);
+        for (int c = static_cast<int>(threadIdx.x); c < vec_h;
+             c += static_cast<int>(blockDim.x)) {
+          st_cs_v4_u32(peer_in + dst_row + c, hidden_v[src_row + c]);
+        }
+      }
+    }
+
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, WORLD_SIZE,
+                                  gen);
+
+    // Phase 2: Reduce own shard in FP32 + Residual Add + RMSNorm + PUSH AG.
+    const uint4* local_in = reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
+    for (int lrow = static_cast<int>(blockIdx.x); lrow < cur_tpr;
+         lrow += static_cast<int>(gridDim.x)) {
+      const size_t row_idx =
+          static_cast<size_t>(self * total_tpr + base_lrow + lrow);
+      const size_t row_u4 = row_idx * static_cast<size_t>(vec_h);
+      const size_t lrow_u4 =
+          static_cast<size_t>(lrow) * static_cast<size_t>(vec_h);
+
+      uint4 reg_x0 = make_uint4(0u, 0u, 0u, 0u);
+      uint4 reg_x1 = make_uint4(0u, 0u, 0u, 0u);
+      float sum_sq = 0.0f;
+
+      for (int c = static_cast<int>(threadIdx.x), iter = 0; c < vec_h;
+           c += static_cast<int>(blockDim.x), ++iter) {
+        const uint4 v0 = hidden_v[row_u4 + c];
+        float a0, a1, a2, a3, a4, a5, a6, a7;
+        if constexpr (WORLD_SIZE == 2) {
+          const uint4 v1 = ld_global_cv_v4_u32(local_in + lrow_u4 + c);
+          unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
+          add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
+        } else {
+          const int p1 = (self + 1) & 3;
+          const int p2 = (self + 2) & 3;
+          const int p3 = (self + 3) & 3;
+          const int s1 = (p1 < self) ? p1 : (p1 - 1);
+          const int s2 = (p2 < self) ? p2 : (p2 - 1);
+          const int s3 = (p3 < self) ? p3 : (p3 - 1);
+          const uint4 v1 = ld_global_cv_v4_u32(
+              local_in + static_cast<size_t>(s1) * shard_u4 + lrow_u4 + c);
+          const uint4 v2 = ld_global_cv_v4_u32(
+              local_in + static_cast<size_t>(s2) * shard_u4 + lrow_u4 + c);
+          const uint4 v3 = ld_global_cv_v4_u32(
+              local_in + static_cast<size_t>(s3) * shard_u4 + lrow_u4 + c);
+          reduce4_sym_fp16_u4(v0, v1, v2, v3, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+
+        const uint4 out_h = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+        if (iter >= 2) {
+          hidden_v[row_u4 + c] = out_h;
+        }
+        if (iter == 0) reg_x0 = out_h;
+        if (iter == 1) reg_x1 = out_h;
+        sum_sq += sum_sq_u4(out_h);
+      }
+
+      const float total_sum_sq = block_reduce_sum(sum_sq);
+      const float inv_rms =
+          rsqrtf(total_sum_sq / static_cast<float>(hidden_size) + eps);
+
+      for (int c = static_cast<int>(threadIdx.x), iter = 0; c < vec_h;
+           c += static_cast<int>(blockDim.x), ++iter) {
+        const uint4 x_u4 =
+            (iter == 0)
+                ? reg_x0
+                : ((iter == 1) ? reg_x1 : hidden_v[row_u4 + c]);
+        const uint4 w_u4 =
+            (iter == 0) ? reg_w0 : ((iter == 1) ? reg_w1 : __ldg(weight_v + c));
+        const uint4 norm_u4 = norm_scale_u4(x_u4, w_u4, inv_rms, 0.0f);
+        // Only the rank that owns this column gets it.
+        const int owner = c / vec_l;
+        const int col = c - owner * vec_l;
+        if (owner == self) {
+          out_v[row_idx * static_cast<size_t>(out_vec) + col] = norm_u4;
+        } else {
+          const int p_slot = (self < owner) ? self : (self - 1);
+          uint4* peer_out =
+              reinterpret_cast<uint4*>(tbl->stage_out[slot][owner]);
+          st_cs_v4_u32(peer_out + static_cast<size_t>(p_slot) * shard_u4 +
+                           static_cast<size_t>(lrow) *
+                               static_cast<size_t>(vec_l) +
+                           col,
+                       norm_u4);
+        }
+      }
+    }
+
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->gather_flags[slot], self,
+                                  WORLD_SIZE, gen);
+
+    // Phase 3: copy this rank's columns of the peers' rows into out_local.
+    const uint4* local_out =
+        reinterpret_cast<const uint4*>(tbl->stage_out[slot][self]);
+    for (int lrow = static_cast<int>(blockIdx.x); lrow < cur_tpr;
+         lrow += static_cast<int>(gridDim.x)) {
+#pragma unroll
+      for (int s = 1; s < WORLD_SIZE; ++s) {
+        const int peer = (self + s) & (WORLD_SIZE - 1);
+        const int p_slot = (peer < self) ? peer : (peer - 1);
+        const size_t dst_row =
+            static_cast<size_t>(peer * total_tpr + base_lrow + lrow) *
+            static_cast<size_t>(out_vec);
+        const size_t src_row =
+            static_cast<size_t>(p_slot) * shard_u4 +
+            static_cast<size_t>(lrow) * static_cast<size_t>(vec_l);
+        for (int c = static_cast<int>(threadIdx.x); c < vec_l;
+             c += static_cast<int>(blockDim.x)) {
+          out_v[dst_row + c] = ld_global_cv_v4_u32(local_out + src_row + c);
+        }
+      }
+    }
+  }
+
+  p2p_commit_generation(tbl, gen);
+}
+
+// ---- Kernel 6e: as 6d, but each rank keeps its own ROWS with all columns, in place, and nothing is gathered (Mistral 5: the
+// up-projection of a prompt chunk runs on a quarter of the rows). One barrier a turn; see nvlink_fused_wide_res.cu. ----
+template <int WORLD_SIZE>
+__global__
+__launch_bounds__(512, 1) void p2p_prefill_push_rs_rms_norm_own_rows_fp16_kernel(
+    const P2PDevTable* __restrict__ tbl, __half* __restrict__ hidden_inout,
+    const __half* __restrict__ norm_weight, float eps, int32_t num_tokens,
+    int32_t hidden_size, int self) {
+  static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4,
+                "prefill push RS+Norm+AG supports WORLD_SIZE 2 or 4");
+  const int vec_h = hidden_size >> 3;
+  const int total_tpr = num_tokens / WORLD_SIZE;
+  const int max_tpr_chunk = static_cast<int>(
+      (kStageSlotBytes / sizeof(uint4)) /
+      (static_cast<size_t>(WORLD_SIZE - 1) * static_cast<size_t>(vec_h)));
+
+  uint4* hidden_v = reinterpret_cast<uint4*>(hidden_inout);
+  const uint4* weight_v = reinterpret_cast<const uint4*>(norm_weight);
+
+  // Cache norm weights in registers (up to 2 uint4/thread covers H <= 8192).
+  uint4 reg_w0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 reg_w1 = make_uint4(0u, 0u, 0u, 0u);
+  if (static_cast<int>(threadIdx.x) < vec_h) {
+    reg_w0 = __ldg(weight_v + threadIdx.x);
+  }
+  if (static_cast<int>(threadIdx.x + blockDim.x) < vec_h) {
+    reg_w1 = __ldg(weight_v + threadIdx.x + blockDim.x);
+  }
+
+  uint32_t gen = ld_global_cv_u32(tbl->local_gen);
+  const size_t shard_u4 =
+      static_cast<size_t>(max_tpr_chunk) * static_cast<size_t>(vec_h);
+
+  for (int base_lrow = 0; base_lrow < total_tpr; base_lrow += max_tpr_chunk) {
+    ++gen;
+    const uint32_t slot = gen & 1u;
+    const int cur_tpr = ((total_tpr - base_lrow) < max_tpr_chunk)
+                            ? (total_tpr - base_lrow)
+                            : max_tpr_chunk;
+
+    // Phase 1: PUSH each peer's owned rows directly into peer's stage_in[slot].
+    for (int lrow = static_cast<int>(blockIdx.x); lrow < cur_tpr;
+         lrow += static_cast<int>(gridDim.x)) {
+#pragma unroll
+      for (int s = 1; s < WORLD_SIZE; ++s) {
+        const int peer = (self + s) & (WORLD_SIZE - 1);
+        const int p_slot = (self < peer) ? self : (self - 1);
+        const size_t src_row =
+            static_cast<size_t>(peer * total_tpr + base_lrow + lrow) *
+            static_cast<size_t>(vec_h);
+        const size_t dst_row =
+            static_cast<size_t>(p_slot) * shard_u4 +
+            static_cast<size_t>(lrow) * static_cast<size_t>(vec_h);
+        uint4* peer_in = reinterpret_cast<uint4*>(tbl->stage_in[slot][peer]);
+        for (int c = static_cast<int>(threadIdx.x); c < vec_h;
+             c += static_cast<int>(blockDim.x)) {
+          st_cs_v4_u32(peer_in + dst_row + c, hidden_v[src_row + c]);
+        }
+      }
+    }
+
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, WORLD_SIZE,
+                                  gen);
+
+    // Phase 2: Reduce own shard in FP32 + Residual Add + RMSNorm + PUSH AG.
+    const uint4* local_in = reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
+    for (int lrow = static_cast<int>(blockIdx.x); lrow < cur_tpr;
+         lrow += static_cast<int>(gridDim.x)) {
+      const size_t row_idx =
+          static_cast<size_t>(self * total_tpr + base_lrow + lrow);
+      const size_t row_u4 = row_idx * static_cast<size_t>(vec_h);
+      const size_t lrow_u4 =
+          static_cast<size_t>(lrow) * static_cast<size_t>(vec_h);
+
+      uint4 reg_x0 = make_uint4(0u, 0u, 0u, 0u);
+      uint4 reg_x1 = make_uint4(0u, 0u, 0u, 0u);
+      float sum_sq = 0.0f;
+
+      for (int c = static_cast<int>(threadIdx.x), iter = 0; c < vec_h;
+           c += static_cast<int>(blockDim.x), ++iter) {
+        const uint4 v0 = hidden_v[row_u4 + c];
+        float a0, a1, a2, a3, a4, a5, a6, a7;
+        if constexpr (WORLD_SIZE == 2) {
+          const uint4 v1 = ld_global_cv_v4_u32(local_in + lrow_u4 + c);
+          unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
+          add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
+        } else {
+          const int p1 = (self + 1) & 3;
+          const int p2 = (self + 2) & 3;
+          const int p3 = (self + 3) & 3;
+          const int s1 = (p1 < self) ? p1 : (p1 - 1);
+          const int s2 = (p2 < self) ? p2 : (p2 - 1);
+          const int s3 = (p3 < self) ? p3 : (p3 - 1);
+          const uint4 v1 = ld_global_cv_v4_u32(
+              local_in + static_cast<size_t>(s1) * shard_u4 + lrow_u4 + c);
+          const uint4 v2 = ld_global_cv_v4_u32(
+              local_in + static_cast<size_t>(s2) * shard_u4 + lrow_u4 + c);
+          const uint4 v3 = ld_global_cv_v4_u32(
+              local_in + static_cast<size_t>(s3) * shard_u4 + lrow_u4 + c);
+          reduce4_sym_fp16_u4(v0, v1, v2, v3, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+
+        const uint4 out_h = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+        if (iter >= 2) {
+          hidden_v[row_u4 + c] = out_h;
+        }
+        if (iter == 0) reg_x0 = out_h;
+        if (iter == 1) reg_x1 = out_h;
+        sum_sq += sum_sq_u4(out_h);
+      }
+
+      const float total_sum_sq = block_reduce_sum(sum_sq);
+      const float inv_rms =
+          rsqrtf(total_sum_sq / static_cast<float>(hidden_size) + eps);
+
+      for (int c = static_cast<int>(threadIdx.x), iter = 0; c < vec_h;
+           c += static_cast<int>(blockDim.x), ++iter) {
+        const uint4 x_u4 =
+            (iter == 0)
+                ? reg_x0
+                : ((iter == 1) ? reg_x1 : hidden_v[row_u4 + c]);
+        const uint4 w_u4 =
+            (iter == 0) ? reg_w0 : ((iter == 1) ? reg_w1 : __ldg(weight_v + c));
+        const uint4 norm_u4 = norm_scale_u4(x_u4, w_u4, inv_rms, 0.0f);
+        hidden_v[row_u4 + c] = norm_u4;
+      }
+    }
+  }
+
+  p2p_commit_generation(tbl, gen);
+}
+
+// ---- Kernel 6f: the three results a prompt chunk's rows are routed with, gathered in one launch (Mistral 5, rows dealt out in
+// quarters): the latent rows, the experts' ids and their weights. A row travels as vec_lat + words / 4 uint4. Four ranks;
+// one barrier, so the two stage slots are safe for the reason given in nvlink_fused_wide_res.cu. ----
+__global__ __launch_bounds__(256, 1) void p2p_prefill_gather_routes_kernel(
+    const P2PDevTable* __restrict__ tbl, uint4* __restrict__ latent,
+    uint32_t* __restrict__ ids, uint32_t* __restrict__ weights, int32_t rows,
+    int32_t vec_lat, int32_t top_k, int self) {
+  constexpr int W = 4;
+  const uint32_t gen = ld_global_cv_u32(tbl->local_gen) + 1u;
+  const uint32_t slot = gen & 1u;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int vec_row = vec_lat + (2 * top_k + 3) / 4;
+  const size_t shard = static_cast<size_t>(rows) * static_cast<size_t>(vec_row);
+  // Work of a thread: uint4 `tid` of a row, or for the tail one uint4 of ids and weights.
+  // A block takes whole rows; with vec_row <= 128 a second half of the threads takes the next row at the same time.
+  const int lanes = vec_row <= 128 ? 2 : 1;
+  const int col = lanes == 2 ? (tid & 127) : tid;
+  const int lane = lanes == 2 ? (tid >> 7) : 0;
+  const bool busy = col < vec_row;
+  const int step = static_cast<int>(gridDim.x) * lanes;
+  const int start = static_cast<int>(blockIdx.x) * lanes + lane;
+
+  auto word = [&](size_t row, int w) -> uint32_t* {
+    return w < top_k ? ids + row * static_cast<size_t>(top_k) + w
+                     : weights + row * static_cast<size_t>(top_k) + (w - top_k);
+  };
+  if (busy) {
+    for (int lrow = start; lrow < rows; lrow += step) {
+      const size_t row = static_cast<size_t>(self) * static_cast<size_t>(rows) + lrow;
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (col < vec_lat) {
+        v = latent[row * static_cast<size_t>(vec_lat) + col];
+      } else {
+        const int w = (col - vec_lat) * 4;
+        if (w < 2 * top_k) v.x = *word(row, w);
+        if (w + 1 < 2 * top_k) v.y = *word(row, w + 1);
+        if (w + 2 < 2 * top_k) v.z = *word(row, w + 2);
+        if (w + 3 < 2 * top_k) v.w = *word(row, w + 3);
+      }
+#pragma unroll
+      for (int s = 1; s < W; ++s) {
+        const int peer = (self + s) & 3;
+        const int p_slot = (self < peer) ? self : (self - 1);
+        st_cs_v4_u32(reinterpret_cast<uint4*>(tbl->stage_in[slot][peer]) +
+                         static_cast<size_t>(p_slot) * shard +
+                         static_cast<size_t>(lrow) * vec_row + col,
+                     v);
+      }
+    }
+  }
+
+  p2p_block_barrier<W>(tbl, tbl->ready_flags[slot], self, W, gen);
+
+  if (busy) {
+    const uint4* local_in = reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
+    for (int lrow = start; lrow < rows; lrow += step) {
+#pragma unroll
+      for (int s = 1; s < W; ++s) {
+        const int peer = (self + s) & 3;
+        const int p_slot = (peer < self) ? peer : (peer - 1);
+        const size_t row = static_cast<size_t>(peer) * static_cast<size_t>(rows) + lrow;
+        const uint4 v = ld_global_cv_v4_u32(local_in + static_cast<size_t>(p_slot) * shard +
+                                            static_cast<size_t>(lrow) * vec_row + col);
+        if (col < vec_lat) {
+          latent[row * static_cast<size_t>(vec_lat) + col] = v;
+        } else {
+          const int w = (col - vec_lat) * 4;
+          if (w < 2 * top_k) *word(row, w) = v.x;
+          if (w + 1 < 2 * top_k) *word(row, w + 1) = v.y;
+          if (w + 2 < 2 * top_k) *word(row, w + 2) = v.z;
+          if (w + 3 < 2 * top_k) *word(row, w + 3) = v.w;
+        }
+      }
+    }
+  }
+  p2p_commit_generation(tbl, gen);
+}
+
+// ---- Kernel 6g: from shares of the columns to shares of the rows. Every rank holds `vec` uint4 of ITS columns for all 4 * rows rows;
+// afterwards each holds all 4 * vec of its own rows. (Mistral 5 prompt chunks: heads of a mixer, before the output projection.)
+// Four ranks, one barrier; stage slots as in nvlink_fused_wide_res.cu. ----
+__global__ __launch_bounds__(256, 1) void p2p_prefill_rows_to_cols_kernel(
+    const P2PDevTable* __restrict__ tbl, const uint4* __restrict__ src,
+    uint4* __restrict__ dst, int32_t rows, int32_t vec, int self) {
+  constexpr int W = 4;
+  const uint32_t gen = ld_global_cv_u32(tbl->local_gen) + 1u;
+  const uint32_t slot = gen & 1u;
+  const int tid = static_cast<int>(threadIdx.x);
+  const size_t shard = static_cast<size_t>(rows) * static_cast<size_t>(vec);
+  // As many rows side by side as the threads of a block cover; vec <= 256.
+  const int lanes = 256 / vec;
+  const int lane = tid / vec;
+  const int col = tid - lane * vec;
+  const bool busy = lane < lanes;
+  const int step = static_cast<int>(gridDim.x) * lanes;
+  const int start = static_cast<int>(blockIdx.x) * lanes + lane;
+  if (busy) {
+    for (int lrow = start; lrow < rows; lrow += step) {
+      const size_t at = static_cast<size_t>(lrow) * vec + col;
+      dst[(static_cast<size_t>(lrow) * W + self) * vec + col] = src[static_cast<size_t>(self) * shard + at];
+#pragma unroll
+      for (int s = 1; s < W; ++s) {
+        const int peer = (self + s) & 3;
+        const int p_slot = (self < peer) ? self : (self - 1);
+        st_cs_v4_u32(reinterpret_cast<uint4*>(tbl->stage_in[slot][peer]) + static_cast<size_t>(p_slot) * shard + at,
+                     src[static_cast<size_t>(peer) * shard + at]);
+      }
+    }
+  }
+
+  p2p_block_barrier<W>(tbl, tbl->ready_flags[slot], self, W, gen);
+
+  if (busy) {
+    const uint4* local_in = reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
+    for (int lrow = start; lrow < rows; lrow += step) {
+      const size_t at = static_cast<size_t>(lrow) * vec + col;
+#pragma unroll
+      for (int s = 1; s < W; ++s) {
+        const int peer = (self + s) & 3;
+        const int p_slot = (peer < self) ? peer : (peer - 1);
+        dst[(static_cast<size_t>(lrow) * W + peer) * vec + col] =
+            ld_global_cv_v4_u32(local_in + static_cast<size_t>(p_slot) * shard + at);
+      }
+    }
+  }
+  p2p_commit_generation(tbl, gen);
+}
+
 // Specialized H=5120 (640 uint4/row) 320-thread 2-CTA/SM prefill PUSH RS+Norm+AG
 // (Absorbed from v1.6.1 sm70_27b_prefill.cu: exact 2 unrolled uint4/thread,
 //  0 thread waste, st.global.cs remote pushes, __ldcs local staging reads).
@@ -852,6 +1290,10 @@ void preload_comm_fused_norm_module(int world_size) {
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<4, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<4, false>);
     (void)cudaFuncGetAttributes(&attr, p2p_prefill_push_rs_rms_norm_ag_fp16_kernel<4>);
+    (void)cudaFuncGetAttributes(&attr, p2p_prefill_push_rs_rms_norm_own_cols_fp16_kernel<4>);
+    (void)cudaFuncGetAttributes(&attr, p2p_prefill_push_rs_rms_norm_own_rows_fp16_kernel<4>);
+    (void)cudaFuncGetAttributes(&attr, p2p_prefill_gather_routes_kernel);
+    (void)cudaFuncGetAttributes(&attr, p2p_prefill_rows_to_cols_kernel);
     (void)cudaFuncGetAttributes(&attr, p2p_prefill_push_rs_rms_norm_ag_h5120_fp16_kernel<4>);
   } else if (world_size == 8) {
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<8, true>);
@@ -865,6 +1307,174 @@ void preload_comm_fused_norm_module(int world_size) {
 }  // namespace onecat::comm
 
 extern "C" {
+
+OnecatStatus onecat_comm_prefill_push_rs_rms_norm_own_cols_fp16(
+    OnecatComm comm, const OnecatCommRmsNormDesc* desc, void* out_local,
+    int32_t out_stride, OnecatStream stream) {
+  if (!comm || !desc || !desc->hidden_inout || !desc->norm_weight ||
+      !out_local || desc->residual_inout || desc->gemma_style ||
+      desc->num_tokens < 0 || desc->hidden_size <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_comm_prefill_push_rs_rms_norm_own_cols_fp16: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int32_t num_tokens = desc->num_tokens;
+  const int32_t hidden_size = desc->hidden_size;
+  if (num_tokens == 0) return ONECAT_OK;
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group || !comm->p2p_group->has_device_comm()) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  auto& g = *comm->p2p_group;
+  const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(desc->hidden_inout) |
+                             reinterpret_cast<uintptr_t>(out_local) |
+                             reinterpret_cast<uintptr_t>(desc->norm_weight);
+  if (g.world_size != 4 || (num_tokens % 4) != 0 || (hidden_size & 31) != 0 ||
+      hidden_size > 8192 || out_stride < hidden_size / 4 ||
+      (out_stride & 7) != 0 || (ptr_bits & 15u) != 0u) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  onecat::detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  int32_t stream_sms = 0;
+  const OnecatStatus sms_status = onecat::comm::query_onecat_stream_sm_count(
+      comm->device_id, stream, &stream_sms);
+  if (sms_status != ONECAT_OK) return sms_status;
+  // The same grid as the kernel that gathers all columns: every block is resident.
+  const int32_t max_blocks = std::min<int32_t>(
+      std::min<int32_t>(onecat::comm::kMaxBarrierBlocks, 64), stream_sms);
+  const int32_t blocks =
+      std::max<int32_t>(1, std::min<int32_t>(num_tokens / 4, max_blocks));
+  const int32_t threads = onecat::comm::choose_norm_threads(hidden_size, true);
+  onecat::comm::p2p_prefill_push_rs_rms_norm_own_cols_fp16_kernel<4>
+      <<<blocks, threads, 0, cu_stream>>>(
+          g.dev_tables[comm->rank], static_cast<__half*>(desc->hidden_inout),
+          static_cast<__half*>(out_local), out_stride,
+          static_cast<const __half*>(desc->norm_weight), desc->eps, num_tokens,
+          hidden_size, comm->rank);
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
+OnecatStatus onecat_comm_prefill_push_rs_rms_norm_own_rows_fp16(
+    OnecatComm comm, const OnecatCommRmsNormDesc* desc,
+    OnecatStream stream) {
+  if (!comm || !desc || !desc->hidden_inout || !desc->norm_weight ||
+      desc->residual_inout || desc->gemma_style ||
+      desc->num_tokens < 0 || desc->hidden_size <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_comm_prefill_push_rs_rms_norm_own_rows_fp16: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int32_t num_tokens = desc->num_tokens;
+  const int32_t hidden_size = desc->hidden_size;
+  if (num_tokens == 0) return ONECAT_OK;
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group || !comm->p2p_group->has_device_comm()) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  auto& g = *comm->p2p_group;
+  const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(desc->hidden_inout) |
+                             reinterpret_cast<uintptr_t>(desc->norm_weight);
+  if (g.world_size != 4 || (num_tokens % 4) != 0 || (hidden_size & 7) != 0 ||
+      hidden_size > 8192 || (ptr_bits & 15u) != 0u) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  onecat::detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  int32_t stream_sms = 0;
+  const OnecatStatus sms_status = onecat::comm::query_onecat_stream_sm_count(
+      comm->device_id, stream, &stream_sms);
+  if (sms_status != ONECAT_OK) return sms_status;
+  // The same grid as the kernel that gathers all columns: every block is resident.
+  const int32_t max_blocks = std::min<int32_t>(
+      std::min<int32_t>(onecat::comm::kMaxBarrierBlocks, 64), stream_sms);
+  const int32_t blocks =
+      std::max<int32_t>(1, std::min<int32_t>(num_tokens / 4, max_blocks));
+  const int32_t threads = onecat::comm::choose_norm_threads(hidden_size, true);
+  onecat::comm::p2p_prefill_push_rs_rms_norm_own_rows_fp16_kernel<4>
+      <<<blocks, threads, 0, cu_stream>>>(
+          g.dev_tables[comm->rank], static_cast<__half*>(desc->hidden_inout),
+          static_cast<const __half*>(desc->norm_weight), desc->eps, num_tokens,
+          hidden_size, comm->rank);
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
+OnecatStatus onecat_comm_prefill_gather_routes(
+    OnecatComm comm, void* latent_fp16, int32_t* ids, float* weights,
+    int32_t rows_each, int32_t latent_dim, int32_t top_k, OnecatStream stream) {
+  if (!comm || !latent_fp16 || !ids || !weights || rows_each < 0 ||
+      latent_dim <= 0 || top_k <= 0) {
+    onecat::detail::set_last_error("onecat_comm_prefill_gather_routes: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (rows_each == 0) return ONECAT_OK;
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group || !comm->p2p_group->has_device_comm()) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  auto& g = *comm->p2p_group;
+  const int32_t vec_row = latent_dim / 8 + (2 * top_k + 3) / 4;
+  if (g.world_size != 4 || (latent_dim & 7) != 0 || vec_row > 256 ||
+      (reinterpret_cast<uintptr_t>(latent_fp16) & 15u) != 0u ||
+      3u * static_cast<size_t>(rows_each) * static_cast<size_t>(vec_row) * sizeof(uint4) >
+          onecat::comm::kStageSlotBytes) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  onecat::detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  int32_t stream_sms = 0;
+  const OnecatStatus sms_status = onecat::comm::query_onecat_stream_sm_count(
+      comm->device_id, stream, &stream_sms);
+  if (sms_status != ONECAT_OK) return sms_status;
+  const int32_t blocks = std::max<int32_t>(
+      1, std::min<int32_t>(rows_each, std::min<int32_t>(onecat::comm::kMaxBarrierBlocks, stream_sms)));
+  onecat::comm::p2p_prefill_gather_routes_kernel
+      <<<blocks, 256, 0, onecat::detail::unwrap_stream(stream)>>>(
+          g.dev_tables[comm->rank], static_cast<uint4*>(latent_fp16),
+          reinterpret_cast<uint32_t*>(ids), reinterpret_cast<uint32_t*>(weights), rows_each,
+          latent_dim / 8, top_k, comm->rank);
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
+OnecatStatus onecat_comm_prefill_rows_to_cols_fp16(
+    OnecatComm comm, const void* src, void* dst, int32_t rows_each,
+    int32_t cols_each, OnecatStream stream) {
+  if (!comm || !src || !dst || src == dst || rows_each < 0 || cols_each <= 0) {
+    onecat::detail::set_last_error("onecat_comm_prefill_rows_to_cols_fp16: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (rows_each == 0) return ONECAT_OK;
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group || !comm->p2p_group->has_device_comm()) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  auto& g = *comm->p2p_group;
+  if (g.world_size != 4 || (cols_each & 7) != 0 || cols_each > 2048 ||
+      ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) != 0u ||
+      3u * static_cast<size_t>(rows_each) * static_cast<size_t>(cols_each) * 2u >
+          onecat::comm::kStageSlotBytes) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  onecat::detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  int32_t stream_sms = 0;
+  const OnecatStatus sms_status = onecat::comm::query_onecat_stream_sm_count(
+      comm->device_id, stream, &stream_sms);
+  if (sms_status != ONECAT_OK) return sms_status;
+  const int32_t blocks = std::max<int32_t>(
+      1, std::min<int32_t>(rows_each, std::min<int32_t>(onecat::comm::kMaxBarrierBlocks, stream_sms)));
+  onecat::comm::p2p_prefill_rows_to_cols_kernel
+      <<<blocks, 256, 0, onecat::detail::unwrap_stream(stream)>>>(
+          g.dev_tables[comm->rank], static_cast<const uint4*>(src), static_cast<uint4*>(dst),
+          rows_each, cols_each / 8, comm->rank);
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
 
 OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream) {

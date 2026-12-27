@@ -6,6 +6,7 @@
 #pragma once
 
 #include "moe_fused_common.cuh"
+#include "kernels/spec_decode/live_rows.h"
 
 namespace onecat::sm70::moe_detail {
 
@@ -143,12 +144,13 @@ __global__ __launch_bounds__(32, 1) void moe_latent_route_plan_small_kernel(
 
 // Fused 1-CTA 4-warp/token (128t/tok) 1-stage ping-pong Sigmoid+Bias Top-K +
 // Route Planner (M <= 6, S = M*top_k <= 64, E <= 512, top_k <= 16): bit-exact.
+template <bool Prefix>
 __global__ __launch_bounds__(768, 1) void moe_latent_sigmoid_topk_plan_kernel(
     const float* __restrict__ logits_fp32,
     const float* __restrict__ router_biases, int32_t* __restrict__ out_ids,
     float* __restrict__ out_weights, int32_t* __restrict__ perm,
     int32_t* __restrict__ gids, int32_t* __restrict__ goff, int M, int E,
-    int top_k, int ngroups_max, float routed_scale) {
+    int top_k, int ngroups_max, float routed_scale, const int32_t* drops) {
   __shared__ uint64_t s_wmax[2][6][4];
   __shared__ int32_t s_ids[64];
 
@@ -158,9 +160,10 @@ __global__ __launch_bounds__(768, 1) void moe_latent_sigmoid_topk_plan_kernel(
   const int tok = warp >> 2;
   const int tw = warp & 3;
   const int local_tid = (tw << 5) | lane;
+  const int kept = Prefix ? live::plan_rows(M, *drops) : M;
 
   uint64_t p0 = 0ull, p1 = 0ull, p2 = 0ull, p3 = 0ull;
-  if (tok < M) {
+  if (tok < kept) {
     const float* lrow = logits_fp32 + static_cast<size_t>(tok) * E;
     const bool has_b = (router_biases != nullptr);
     p0 = router_pack_key(lrow, router_biases, has_b, local_tid, E);
@@ -180,9 +183,9 @@ __global__ __launch_bounds__(768, 1) void moe_latent_sigmoid_topk_plan_kernel(
       const uint64_t o = router_shfl_u64(v, mask);
       if (o > v) v = o;
     }
-    if (tok < M && lane == 0) s_wmax[buf][tok][tw] = v;
+    if (tok < kept && lane == 0) s_wmax[buf][tok][tw] = v;
     __syncthreads();
-    if (tok < M) {
+    if (tok < kept) {
       uint64_t best = s_wmax[buf][tok][lane & 3];
       const uint64_t b2 = router_shfl_u64(best, 2);
       if (b2 > best) best = b2;
@@ -200,7 +203,13 @@ __global__ __launch_bounds__(768, 1) void moe_latent_sigmoid_topk_plan_kernel(
   }
   __syncthreads();
 
-  if (tok < M && tw == 0) {
+  // Invalid IDs keep both route-sum implementations from reading old W2
+  // partials. The planner sees only the prefix, including shared experts.
+  if (Prefix && tok >= kept && local_tid < top_k) {
+    out_ids[tok * top_k + local_tid] = -1;
+    out_weights[tok * top_k + local_tid] = 0.f;
+  }
+  if (tok < kept && tw == 0) {
     const float* lrow = logits_fp32 + static_cast<size_t>(tok) * E;
     const int32_t eid = (lane < top_k) ? s_ids[tok * top_k + lane] : 0;
     const float sc =
@@ -217,7 +226,7 @@ __global__ __launch_bounds__(768, 1) void moe_latent_sigmoid_topk_plan_kernel(
     }
   }
   if (warp == 0) {
-    route_plan_small_warp<true>(s_ids, perm, gids, goff, M * top_k, E,
+    route_plan_small_warp<true>(s_ids, perm, gids, goff, kept * top_k, E,
                                 ngroups_max, lane);
   }
 }

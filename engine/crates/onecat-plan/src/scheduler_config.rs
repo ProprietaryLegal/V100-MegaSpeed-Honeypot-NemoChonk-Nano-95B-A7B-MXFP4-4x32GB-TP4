@@ -5,6 +5,8 @@
 // Keeps `EngineConfig` within its strict <= 25-field structural ceiling while exposing first-class
 // typed scheduling, eviction, hybrid-checkpoint, admission-watermark, and state-VRAM ratio knobs.
 
+use std::num::NonZeroU32;
+
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
@@ -156,6 +158,10 @@ impl PdRole {
     }
 }
 
+/// Most decode rounds one prefill chunk may be followed by: at 64 a prompt on four V100s already
+/// waits longer for the rounds than for its own chunks.
+pub const MAX_DECODE_ROUNDS_PER_CHUNK: NonZeroU32 = NonZeroU32::new(64).unwrap();
+
 /// Strongly-typed SGLang-aligned scheduler & unified prefix-cache configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerPolicyConfig {
@@ -190,6 +196,11 @@ pub struct SchedulerPolicyConfig {
     /// Smaller prefill chunks for short prompts (`None`: every prompt uses `--prefill-chunk`).
     #[serde(default)]
     pub short_prompt_chunking: Option<ShortPromptChunking>,
+    /// Decode rounds that run after each prefill chunk while another request is generating
+    /// (`--decode-rounds-per-chunk`; `1`, the default, alternates chunk and round).
+    /// One pipeline stage, no attention data parallelism.
+    #[serde(default = "default_decode_rounds_per_chunk")]
+    pub decode_rounds_per_chunk: NonZeroU32,
     /// Lockstep Attention-DP x Global-EP and L3 NVMe topology knobs.
     #[serde(default)]
     pub topology: TopologyConfig,
@@ -211,6 +222,10 @@ fn default_prefill_lane() -> bool {
     false
 }
 
+fn default_decode_rounds_per_chunk() -> NonZeroU32 {
+    NonZeroU32::MIN
+}
+
 impl Default for SchedulerPolicyConfig {
     fn default() -> Self {
         Self {
@@ -225,6 +240,7 @@ impl Default for SchedulerPolicyConfig {
             auto_l2_state_pool: true,
             prefill_lane: false,
             short_prompt_chunking: None,
+            decode_rounds_per_chunk: default_decode_rounds_per_chunk(),
             topology: TopologyConfig::default(),
         }
     }
@@ -248,6 +264,17 @@ impl SchedulerPolicyConfig {
             bail!(
                 "--prefix-state-vram-ratio must be in [{MIN_PREFIX_STATE_VRAM_RATIO}, {MAX_PREFIX_STATE_VRAM_RATIO}] (got {})",
                 self.prefix_state_vram_ratio
+            );
+        }
+        if self.decode_rounds_per_chunk > MAX_DECODE_ROUNDS_PER_CHUNK {
+            bail!(
+                "--decode-rounds-per-chunk must be in [1, {MAX_DECODE_ROUNDS_PER_CHUNK}] (got {})",
+                self.decode_rounds_per_chunk
+            );
+        }
+        if self.decode_rounds_per_chunk > NonZeroU32::MIN && self.topology.dp_size > 1 {
+            bail!(
+                "--decode-rounds-per-chunk needs --dp 1: the data-parallel coordinator takes its own turns"
             );
         }
         Ok(())
@@ -341,6 +368,18 @@ mod tests {
                 "expected error for vram_ratio={bad}"
             );
         }
+        let rounds = |n, dp_size| SchedulerPolicyConfig {
+            decode_rounds_per_chunk: NonZeroU32::new(n).unwrap(),
+            topology: TopologyConfig {
+                dp_size,
+                ..TopologyConfig::default()
+            },
+            ..SchedulerPolicyConfig::default()
+        };
+        assert!(rounds(64, 1).validate().is_ok());
+        assert!(rounds(65, 1).validate().is_err());
+        assert!(rounds(1, 2).validate().is_ok());
+        assert!(rounds(2, 2).validate().is_err());
         let edge = SchedulerPolicyConfig {
             schedule_conservativeness: 0.0,
             prefix_state_vram_ratio: 0.55,

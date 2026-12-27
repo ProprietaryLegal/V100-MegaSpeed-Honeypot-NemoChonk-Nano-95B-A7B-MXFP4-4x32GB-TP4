@@ -13,30 +13,23 @@ use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatCommRmsNormDesc, OnecatKvCodec,
-    OnecatMtpAdvanceDesc, OnecatMtpPrepRoundDesc, OnecatStream, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatCommRmsNormDesc, OnecatMtpAdvanceDesc,
+    OnecatMtpPrepRoundDesc, OnecatStream, Session,
 };
 
-use crate::blocks::StepDeviceStaging;
+use crate::blocks::{Chooses, DraftRows, Histograms, NoiseRows, SharedNoise, StepDeviceStaging};
 use crate::{GraphCaptureDims, StepInput};
 
-use super::dsa::DsaLayerArgs;
+use super::dense::forward_dense_rows;
+use super::dsa::{DsaCache, DsaLayerArgs};
 use super::layers::rms_norm_fp16;
+use super::live_rows::Destination;
 use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed};
 use super::types::{
-    Mistral5ExecView, Mistral5MtpState, Mistral5Rank, compute_bt_row_delta, trim_trailing_neg_one,
+    Mistral5ExecView, Mistral5MtpState, Mistral5Rank, MtpCtrlPtrs, MtpDraw, compute_bt_row_delta,
+    trim_trailing_neg_one,
 };
-
-/// Tiny 256B-aligned MTP control buffers carved from `self.scratch.d_streams` (idle during
-/// single-stream MTP Draft and MTP Sync). `d_q_start[0..eff_b]` == `[0..eff_b)` == `token_to_seq`.
-pub(super) struct MtpCtrlPtrs {
-    pub(super) d_pos: DeviceMutPtr,
-    pub(super) d_slot: DeviceMutPtr,
-    pub(super) d_seq_lens: DeviceMutPtr,
-    pub(super) d_q_start: DeviceMutPtr,
-    pub(super) d_next_tok: DeviceMutPtr,
-    pub(super) d_accept: DeviceMutPtr,
-}
+use super::word_lists::ListRound;
 
 pub(super) struct MtpStepArgs {
     pub(super) tok: DevicePtr,
@@ -163,11 +156,13 @@ impl Mistral5ExecView<'_> {
         if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(ref m8) = mtp_w.eh_proj_m8
         {
-            forward_m8_packed(
+            forward_dense_rows(
+                sess,
                 m8,
                 DevicePtr::from_buf(d_eh_cat),
                 DeviceMutPtr::from_buf(d_x),
                 num_tokens,
+                None,
                 stream,
             )?;
         } else {
@@ -216,7 +211,7 @@ impl Mistral5ExecView<'_> {
         let dsa_args = DsaLayerArgs {
             dsa: &mtp_w.dsa,
             kv_layer: mtp_kv,
-            kv_codec: OnecatKvCodec::ONECAT_KV_FP16,
+            cache: DsaCache::Draft,
             normed_attn: DevicePtr::from_buf(&self.scratch.d_norm1),
             block_table: a.bt,
             token_to_seq: a.t2s,
@@ -228,6 +223,7 @@ impl Mistral5ExecView<'_> {
             max_q_len,
             max_kv_len,
             max_blocks_per_seq,
+            out_by_rows: false,
             defer_output_ar: false,
         };
         self.forward_dsa_kv_only(sess, &dsa_args, stream)
@@ -314,7 +310,7 @@ impl Mistral5ExecView<'_> {
         let dsa_args = DsaLayerArgs {
             dsa: &mtp_w.dsa,
             kv_layer: mtp_kv,
-            kv_codec: OnecatKvCodec::ONECAT_KV_FP16,
+            cache: DsaCache::Draft,
             normed_attn: n1_p,
             block_table: a.bt,
             token_to_seq: a.t2s,
@@ -326,6 +322,7 @@ impl Mistral5ExecView<'_> {
             max_q_len,
             max_kv_len,
             max_blocks_per_seq,
+            out_by_rows: false,
             defer_output_ar: fuse_mtp_ar,
         };
         self.forward_dsa_layer(sess, comm, &dsa_args, &mut mode_a_compacted, stream)?;
@@ -394,23 +391,6 @@ impl Mistral5Rank {
         self.mtp_ref().map(|m| m.capture_k.clamp(1, m.steps.max(1)))
     }
 
-    pub(super) fn mtp_ctrl_ptrs(&self, eff_b: usize) -> Result<MtpCtrlPtrs> {
-        let stride = ((eff_b.max(1) + 1) * 4).next_multiple_of(256);
-        ensure!(
-            stride * 6 <= self.scratch.d_streams.len(),
-            "d_streams too small for MTP ctrl"
-        );
-        let at = |i: usize| DeviceMutPtr::from_buf_offset(&self.scratch.d_streams, i * stride);
-        Ok(MtpCtrlPtrs {
-            d_pos: at(0),
-            d_slot: at(1),
-            d_seq_lens: at(2),
-            d_q_start: at(3),
-            d_next_tok: at(4),
-            d_accept: at(5),
-        })
-    }
-
     pub(super) fn prep_round_desc(
         &self,
         mtp: &Mistral5MtpState,
@@ -465,6 +445,9 @@ impl Mistral5Rank {
             DeviceMutPtr::from_buf(&self.scratch.d_workspace),
             self.scratch.d_workspace.len(),
         );
+        if num_rows == 1 && self.mtp_ref()?.live.is_some() {
+            return self.live_greedy_head(lm_input, out_tok, stream);
+        }
         if (self.lm_head.qpn4_draft().is_some() || self.lm_head.qpn8_target().is_some())
             && self.lm_head.can_capture_argmax(comm)
         {
@@ -476,6 +459,112 @@ impl Mistral5Rank {
             .project_and_local_argmax(sess, lm_input, num_rows, ws, ws_b, 8, 0, stream)?;
         self.lm_head
             .finish_greedy_argmax(comm, num_rows, out_tok, true, true, false, stream)
+    }
+
+    /// The head of a draft row. With shared noise it chooses from the INT8 head's scores: a draft that the exact
+    /// scores would have named otherwise is refused, no more.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_mtp_draft_head(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        draw: MtpDraw,
+        lm_input: DevicePtr,
+        positions: DevicePtr,
+        num_rows: usize,
+        out_tok: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        match draw {
+            MtpDraw::CheckedDrafts(_) | MtpDraw::WordLists => {
+                anyhow::bail!("a checked draft is drawn by its step, in the round that checks it")
+            }
+            MtpDraw::Best => {
+                self.run_mtp_proposal_head(sess, comm, lm_input, num_rows as i32, out_tok, stream)
+            }
+            MtpDraw::SharedNoise => {
+                self.run_mtp_draft_scores(sess, lm_input, num_rows, stream)?;
+                let of = NoiseRows {
+                    rows: num_rows,
+                    rows_per_seq: 1,
+                    positions,
+                    chooses: Chooses::PlaceAfterNext,
+                    histograms: Histograms::None,
+                };
+                self.choose_with_shared_noise(comm, of, out_tok, stream)
+            }
+        }
+    }
+
+    /// The INT8 head's scores of `num_rows` draft rows into `lm_head.d_logits`.
+    fn run_mtp_draft_scores(
+        &self,
+        sess: &Session,
+        lm_input: DevicePtr,
+        num_rows: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let ws = DeviceMutPtr::from_buf(&self.scratch.d_workspace);
+        let ws_b = self.scratch.d_workspace.len();
+        let rows = num_rows as i32;
+        self.lm_head
+            .project_qpn8_logits_only(sess, lm_input, rows, ws, ws_b, 8, 0, stream)
+    }
+
+    fn shared_noise<'a>(&'a self, comm: Option<&'a Comm>) -> Result<(&'a SharedNoise, &'a Comm)> {
+        let noise = self
+            .mtp_ref()?
+            .shared_noise
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("a shared-noise round, but the switch is off"))?;
+        let comm = comm.ok_or_else(|| anyhow::anyhow!("a shared-noise round on one card"))?;
+        Ok((noise, comm))
+    }
+
+    /// The model's rows check the round's drafts; see [`SharedNoise::check_drafts`].
+    pub(super) fn check_mtp_drafts(
+        &self,
+        comm: Option<&Comm>,
+        of: DraftRows,
+        seqs: usize,
+        out_tok: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (noise, comm) = self.shared_noise(comm)?;
+        let drafts = DevicePtr::from_buf(&self.mtp_ref()?.d_round_out);
+        noise.check_drafts(&self.lm_head, comm, of, seqs, drafts, out_tok, stream)
+    }
+
+    pub(super) fn choose_with_shared_noise(
+        &self,
+        comm: Option<&Comm>,
+        of: NoiseRows,
+        out_tok: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (noise, comm) = self.shared_noise(comm)?;
+        noise.choose(&self.lm_head, comm, of, out_tok, stream)
+    }
+
+    /// Exact FP16 scores of `num_rows` target rows into `lm_head.d_logits`.
+    pub(super) fn run_mtp_verify_scores(
+        &self,
+        sess: &Session,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let d_hid = DevicePtr::from_buf(&self.scratch.d_hidden);
+        if (1..=M8_PACKED_MAX_TOKENS).contains(&num_rows)
+            && (self.lm_head.is_sharded() || self.shared.ctx.rank == 0)
+            && let Some(ref m8) = self.shared.weights.lm_head_m8
+        {
+            let out = DeviceMutPtr::from_buf(&self.lm_head.d_logits);
+            return forward_m8_packed(m8, d_hid, out, num_rows, stream);
+        }
+        let ws = DeviceMutPtr::from_buf(&self.scratch.d_workspace);
+        let ws_b = self.scratch.d_workspace.len();
+        self.lm_head
+            .project_logits_only(sess, d_hid, num_rows, ws, ws_b, 32, 0, stream)
     }
 
     /// Runs target verify backbone + copies post-norm hidden states into `mtp.d_verify_hidden`.
@@ -499,8 +588,9 @@ impl Mistral5Rank {
             max_blocks_per_seq,
         };
         let out_ss = Some(DevicePtr::from_buf(&self.d_verify_out_gdn_slots));
-        self.exec_view()
-            .forward_backbone(sess, comm, dims, out_ss, None, None, stream)?;
+        let mut view = self.exec_view();
+        view.verify_drops = self.mtp_ref()?.router_drops(eff_b);
+        view.forward_backbone(sess, comm, dims, out_ss, None, None, stream)?;
         ops_mem::memcpy_d2d_async(
             DeviceMutPtr::from_buf(&self.mtp_ref()?.d_verify_hidden),
             DevicePtr::from_buf(&self.scratch.d_hidden),
@@ -639,7 +729,13 @@ impl Mistral5Rank {
         }
         let lm_in = DevicePtr::from_buf(&self.lm_head.d_last_hidden);
         let n = finished.len() as i32;
-        self.run_mtp_lm_head_argmax(sess, comm, lm_in, n, ctrl.d_next_tok, stream)?;
+        self.run_mtp_proposal_head(sess, comm, lm_in, n, ctrl.d_next_tok, stream)?;
+        self.remember_live(
+            finished.len(),
+            Destination::Prompt(finished[0].slot),
+            ctrl.d_next_tok.as_const(),
+            stream,
+        )?;
         for (i, f) in finished.iter().enumerate() {
             let dst = DeviceMutPtr::from_buf_offset(&mtp.d_draft0_tokens, f.slot * 4);
             ops_mem::memcpy_d2d_async(dst, ctrl.d_next_tok.as_const().byte_add(i * 4), 4, stream)?;
@@ -657,17 +753,43 @@ impl Mistral5Rank {
         base_max_kv_len: i32,
         max_blocks_per_seq: i32,
         fixed_max_kv: bool,
+        draw: MtpDraw,
         stream: OnecatStream,
     ) -> Result<()> {
         let (mtp, ctrl) = (self.mtp_ref()?, self.mtp_ctrl_ptrs(eff_b)?);
         let row_b = (self.shared.ctx.hidden_size as usize) * 2;
-        ops_spec::mtp_prep_round(&self.prep_round_desc(mtp, &ctrl, eff_b, k), stream)?;
+        let segment = self.kstop(eff_b);
+        let end = k;
+        let k = if segment { super::kstop::MAX } else { k };
+        if !segment || end == 1 {
+            ops_spec::mtp_prep_round(&self.prep_round_desc(mtp, &ctrl, eff_b, k), stream)?;
+        }
+        let record = mtp
+            .draft_recorder
+            .as_ref()
+            .filter(|_| !segment && eff_b == 1 && end == 3);
+        if let Some(rec) = record {
+            rec.capture(0, &mtp.d_draft_h_in, stream)?;
+        }
 
-        for step in 1..k {
+        let start = if draw.first_draft_in_round() {
+            0
+        } else if segment {
+            end.saturating_sub(1).max(1)
+        } else {
+            1
+        };
+        for step in start..end {
             let max_kv = if fixed_max_kv {
                 base_max_kv_len
             } else {
                 base_max_kv_len + (step as i32)
+            };
+            // The first draft's hidden state is the last sync's.
+            let from = if step == 0 {
+                &mtp.d_draft_h_in
+            } else {
+                &mtp.d_draft_h_out
             };
             let step_args = MtpStepArgs {
                 tok: DevicePtr::from_buf(&mtp.d_draft_tokens_in),
@@ -679,15 +801,51 @@ impl Mistral5Rank {
                 out: DeviceMutPtr::from_buf(&mtp.d_draft_h_out),
                 dims: (eff_b as i32, eff_b as i32, 1, max_kv, max_blocks_per_seq),
             };
-            self.forward_mtp_step(sess, comm, &step_args, stream)?;
-            self.run_mtp_lm_head_argmax(
-                sess,
-                comm,
-                DevicePtr::from_buf(&mtp.d_draft_h_out),
-                eff_b as i32,
-                ctrl.d_next_tok,
-                stream,
-            )?;
+            if step > 0 {
+                self.forward_mtp_step(sess, comm, &step_args, stream)?;
+                if let Some(rec) = record {
+                    rec.capture(step, &mtp.d_draft_h_out, stream)?;
+                }
+            }
+            if draw == MtpDraw::WordLists {
+                let small = self.draft_head.as_ref();
+                let small = small.ok_or_else(|| anyhow::anyhow!("the small draft head is gone"))?;
+                let of = ListRound {
+                    seqs: eff_b,
+                    steps: k,
+                    positions: DevicePtr::from_buf(&self.step_io.d_positions),
+                };
+                let states = DevicePtr::from_buf(from);
+                let lists = self.sampled_lists()?;
+                lists.draw_draft(small, states, of, step, ctrl.d_next_tok, stream)?;
+            } else if let MtpDraw::CheckedDrafts(histograms) = draw {
+                self.run_mtp_draft_scores(sess, DevicePtr::from_buf(from), eff_b, stream)?;
+                let of = DraftRows {
+                    width: eff_b,
+                    steps: k,
+                    positions: DevicePtr::from_buf(&self.step_io.d_positions),
+                    histograms,
+                };
+                let (noise, comm) = self.shared_noise(comm)?;
+                noise.draw_draft(&self.lm_head, comm, of, step, ctrl.d_next_tok, stream)?;
+            } else {
+                self.run_mtp_draft_head(
+                    sess,
+                    comm,
+                    draw,
+                    DevicePtr::from_buf(from),
+                    ctrl.d_pos.as_const(),
+                    eff_b,
+                    ctrl.d_next_tok,
+                    stream,
+                )?;
+                self.remember_live(
+                    eff_b,
+                    Destination::Step(step),
+                    ctrl.d_next_tok.as_const(),
+                    stream,
+                )?;
+            }
             let adv = OnecatMtpAdvanceDesc {
                 meta: DevicePtr::from_buf(&mtp.d_round_meta).as_typed_ptr::<i32>(),
                 mtp_d_draft_next_tok: ctrl.d_next_tok.as_const().as_typed_ptr::<i32>(),
@@ -705,7 +863,7 @@ impl Mistral5Rank {
                 step_s: step as i32,
             };
             ops_spec::mtp_advance_draft(&adv, stream)?;
-            if step + 1 < k {
+            if step > 0 && step + 1 < k {
                 let (dst, src) = (
                     DeviceMutPtr::from_buf(&mtp.d_draft_h_in),
                     DevicePtr::from_buf(&mtp.d_draft_h_out),

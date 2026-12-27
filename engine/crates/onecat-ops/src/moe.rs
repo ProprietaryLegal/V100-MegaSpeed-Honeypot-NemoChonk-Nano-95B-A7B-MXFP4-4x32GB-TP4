@@ -498,3 +498,12 @@ pub fn moe_router_gemv_topk_plan_sqrtsoftplus_fp32(
     })?;
     Ok(())
 }
+
+pub fn moe_mxfp4_qpn_latent_prefix(
+    desc: &OnecatMoeMxfp4LatentDesc,
+    drops: DevicePtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_mxfp4_qpn_latent_prefix(desc, drops.as_typed_ptr(), stream) })?;
+    Ok(())
+}

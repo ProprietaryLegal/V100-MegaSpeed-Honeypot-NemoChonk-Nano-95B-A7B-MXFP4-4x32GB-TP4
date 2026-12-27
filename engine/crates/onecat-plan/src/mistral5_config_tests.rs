@@ -306,6 +306,15 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
         ..EngineConfig::default()
     };
     let plan = SM70ExecutionPlan::resolve(&auto_cfg, &hw4, &mxfp4).unwrap();
+    let enabled = std::env::var("ONECAT_M5_PEXP").as_deref() == Ok("1");
+    assert_eq!(plan.kernels.mxfp4_shared_scale, enabled);
+    let saved = serde_json::to_value(&plan.kernels).unwrap();
+    assert_eq!(saved.get("mxfp4_shared_scale").is_some(), enabled);
+    let xpp = std::env::var("ONECAT_M5_XPP").as_deref() == Ok("1");
+    assert_eq!(saved.get("mxfp4_xpp").is_some(), xpp);
+    let experts = std::env::var("ONECAT_M5_EXPERTS").as_deref() == Ok("1");
+    assert_eq!(plan.kernels.mxfp4_experts, experts);
+    assert_eq!(saved.get("mxfp4_experts").is_some(), experts);
     assert_eq!(plan.model_family, ModelFamily::Mistral5);
     assert_eq!(plan.dcp_size, 4);
     assert_eq!(
@@ -399,6 +408,9 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
         GemmAccelPolicy::Nvfp4Qpn2DirectPush
     );
     assert_eq!(nv_plan.accel.moe.policy, MoeAccelPolicy::FusedNvfp4);
+    assert!(!nv_plan.kernels.mxfp4_shared_scale);
+    assert!(!nv_plan.kernels.mxfp4_xpp);
+    assert!(!nv_plan.kernels.mxfp4_experts);
     assert_eq!(nv_plan.mtp_steps, 0);
     assert!(!nv_plan.spec_dynamic);
     assert_eq!(nv_plan.vram.kv_block_bytes, 37_120);
@@ -600,4 +612,21 @@ fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
     assert!(!accel.spec.active);
     assert_eq!(accel.spec_draft_steps, 0);
     assert!(accel.spec.reason.contains("MTP3"));
+}
+
+#[test]
+fn kstop_reserves_six_verify_rows_instead_of_the_training_depth() {
+    let hw = v100_32gb_mesh(4);
+    let model = from_mistral_params_value(&official_nemochonk_params()).unwrap();
+    let cfg = EngineConfig {
+        tp_size: 4,
+        mtp_steps: 3,
+        spec_dynamic: false,
+        ..EngineConfig::default()
+    };
+    let on = std::env::var("ONECAT_M5_KSTOP").as_deref() == Ok("1");
+    let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
+    assert_eq!(plan.mtp_steps, if on { 5 } else { 3 });
+    assert_eq!(plan.accel.spec_draft_steps, plan.mtp_steps);
+    assert_eq!(plan.spec_dynamic, on);
 }

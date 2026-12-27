@@ -20,6 +20,8 @@ use tracing::info;
 
 use crate::LinearWeight;
 
+use super::dense::{Dense, Mxfp8Rows, Packing, Part};
+use super::packed_switches::{read_switches, weight_load};
 use super::types::{
     Mistral5DsaWeights, Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5MixerWeights,
     Mistral5Weights, StaticM8Dims,
@@ -40,6 +42,10 @@ pub(super) struct PackedFp16M8 {
     pub(super) k: i32,
     pub(super) tile: i32,
     pub(super) warps: i32,
+    /// `None`: FP16, 1Cat's packing. Else how `buf` is packed at fewer bits (`dense.rs`).
+    pub(super) packing: Option<Packing>,
+    /// The same matrix at 8 bits (`ONECAT_M5_DENSE8=rows`), read by `forward_dense_rows`.
+    pub(super) eight: Option<Mxfp8Rows>,
 }
 
 /// Fused 5-way exact-FP16 M8-packed DSA projection `[wq, wkv, idx_wk, idx_wproj, zero_pad]`.
@@ -81,8 +87,10 @@ pub(super) fn pick_m8_geom(n: i32, k: i32) -> Option<(i32, i32)> {
 }
 
 /// Packs 1..=5 row-major FP16 matrices `[n_i, k]` into one M8-packed weight buffer.
+#[allow(clippy::too_many_arguments)]
 fn pack_m8_concat_impl(
     sess: &Session,
+    dense: &Dense,
     srcs: &[DevicePtr],
     n_list: &[i32],
     k: i32,
@@ -108,6 +116,24 @@ fn pack_m8_concat_impl(
     if align_prefix_n > 0 && (align_prefix_n % tile) != 0 {
         return Ok(None);
     }
+    let parts: Vec<Part> = srcs
+        .iter()
+        .zip(n_list)
+        .map(|(&weight, &count)| Part { weight, count })
+        .collect();
+    if let Some((buf, packing)) =
+        dense.pack(sess, &parts, false, (total_n, k), (tile, warps), stream)?
+    {
+        return Ok(Some(PackedFp16M8 {
+            buf,
+            n: total_n,
+            k,
+            tile,
+            warps,
+            packing: Some(packing),
+            eight: None,
+        }));
+    }
     let nbytes = (total_n as usize)
         .checked_mul(k as usize)
         .and_then(|v| v.checked_mul(2))
@@ -120,22 +146,26 @@ fn pack_m8_concat_impl(
         k,
         tile,
         warps,
+        packing: None,
+        eight: None,
     }))
 }
 
 pub(super) fn pack_m8_single(
     sess: &Session,
+    dense: &Dense,
     src: DevicePtr,
     n: i32,
     k: i32,
     stream: OnecatStream,
 ) -> Result<Option<PackedFp16M8>> {
-    pack_m8_concat_impl(sess, &[src], &[n], k, false, 0, stream)
+    pack_m8_concat_impl(sess, dense, &[src], &[n], k, false, 0, stream)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pack_m8_pair(
     sess: &Session,
+    dense: &Dense,
     src0: DevicePtr,
     n0: i32,
     src1: DevicePtr,
@@ -143,12 +173,13 @@ pub(super) fn pack_m8_pair(
     k: i32,
     stream: OnecatStream,
 ) -> Result<Option<PackedFp16M8>> {
-    pack_m8_concat_impl(sess, &[src0, src1], &[n0, n1], k, true, 0, stream)
+    pack_m8_concat_impl(sess, dense, &[src0, src1], &[n0, n1], k, true, 0, stream)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pack_m8_triple(
     sess: &Session,
+    dense: &Dense,
     src0: DevicePtr,
     n0: i32,
     src1: DevicePtr,
@@ -160,6 +191,7 @@ pub(super) fn pack_m8_triple(
 ) -> Result<Option<PackedFp16M8>> {
     pack_m8_concat_impl(
         sess,
+        dense,
         &[src0, src1, src2],
         &[n0, n1, n2],
         k,
@@ -171,13 +203,28 @@ pub(super) fn pack_m8_triple(
 
 fn pack_m8_linear(
     sess: &Session,
+    dense: &Dense,
     w: &LinearWeight,
     stream: OnecatStream,
 ) -> Result<Option<PackedFp16M8>> {
     match *w {
-        LinearWeight::Fp16 { weight, n, k } => pack_m8_single(sess, weight, n, k, stream),
+        LinearWeight::Fp16 { weight, n, k } => pack_m8_single(sess, dense, weight, n, k, stream),
         _ => Ok(None),
     }
+}
+
+/// [`pack_m8_linear`] with the codes of [`Dense::codes_of`] beside it, if the matrix is one of them.
+fn pack_dense_rows(
+    sess: &Session,
+    dense: &Dense,
+    w: &LinearWeight,
+    stream: OnecatStream,
+) -> Result<Option<PackedFp16M8>> {
+    let Some(mut packed) = pack_m8_linear(sess, dense, w, stream)? else {
+        return Ok(None);
+    };
+    packed.eight = dense.codes_of(sess, w, stream)?;
+    Ok(Some(packed))
 }
 
 fn shared_up_k_pad(w0: &LinearWeight, w1: &LinearWeight) -> Option<(i32, i32, i32, i32)> {
@@ -197,6 +244,7 @@ fn shared_up_k_pad(w0: &LinearWeight, w1: &LinearWeight) -> Option<(i32, i32, i3
 /// `shared_w2 @ d_ffn_inter + up_proj @ moe_normed_local` executes in ONE HMMA884 launch.
 fn pack_m8_k_concat_linear(
     sess: &Session,
+    dense: &Dense,
     w0: &LinearWeight,
     w1: &LinearWeight,
     tmp_slot: &mut Option<DeviceBuffer>,
@@ -226,6 +274,29 @@ fn pack_m8_k_concat_linear(
     let Some((tile, warps)) = pick_m8_geom(n, k_pad) else {
         return Ok(None);
     };
+    let parts = [
+        Part {
+            weight: p0,
+            count: k0,
+        },
+        Part {
+            weight: p1,
+            count: k1,
+        },
+    ];
+    if let Some((buf, packing)) =
+        dense.pack(sess, &parts, true, (n, k_pad), (tile, warps), stream)?
+    {
+        return Ok(Some(PackedFp16M8 {
+            buf,
+            n,
+            k: k_pad,
+            tile,
+            warps,
+            packing: Some(packing),
+            eight: None,
+        }));
+    }
     let nbytes = (n as usize)
         .checked_mul(k_pad as usize)
         .and_then(|v| v.checked_mul(2))
@@ -282,12 +353,15 @@ fn pack_m8_k_concat_linear(
         k: k_pad,
         tile,
         warps,
+        packing: None,
+        eight: None,
     }))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn pack_dsa_fused(
     sess: &Session,
+    dense: &Dense,
     dsa: &Mistral5DsaWeights,
     q_dim: i32,
     kv_dim: i32,
@@ -323,6 +397,42 @@ fn pack_dsa_fused(
         srcs.push(DevicePtr::from_buf(d_zero_pad));
         n_list.push(pad_rows);
     }
+    // Keys and values have scales of their own: a source each.
+    let half = kv_dim / 2;
+    let mut parts: Vec<Part> = srcs
+        .iter()
+        .zip(&n_list)
+        .map(|(&weight, &count)| Part { weight, count })
+        .collect();
+    parts[1].count = half;
+    parts.insert(
+        2,
+        Part {
+            weight: DevicePtr::from_buf_offset(&dsa.wqkv, ((q_dim + half) as usize) * row_b),
+            count: half,
+        },
+    );
+    let fused = |weight: PackedFp16M8| PackedDsaFusedM8 {
+        weight,
+        q_dim,
+        kv_dim,
+        idx_dim,
+        idx_heads,
+        pad_rows,
+    };
+    if let Some((buf, packing)) =
+        dense.pack(sess, &parts, false, (total_n, h), (tile, warps), stream)?
+    {
+        return Ok(Some(fused(PackedFp16M8 {
+            buf,
+            n: total_n,
+            k: h,
+            tile,
+            warps,
+            packing: Some(packing),
+            eight: None,
+        })));
+    }
     let buf = sess.alloc_buffer((total_n as usize) * row_b)?;
     ops_linear::fp16_pack_m8_concat(
         &srcs,
@@ -332,20 +442,15 @@ fn pack_dsa_fused(
         tile,
         stream,
     )?;
-    Ok(Some(PackedDsaFusedM8 {
-        weight: PackedFp16M8 {
-            buf,
-            n: total_n,
-            k: h,
-            tile,
-            warps,
-        },
-        q_dim,
-        kv_dim,
-        idx_dim,
-        idx_heads,
-        pad_rows,
-    }))
+    Ok(Some(fused(PackedFp16M8 {
+        buf,
+        n: total_n,
+        k: h,
+        tile,
+        warps,
+        packing: None,
+        eight: None,
+    })))
 }
 
 #[inline]
@@ -365,7 +470,22 @@ fn m8_base_desc(
         tile: w.tile,
         warps: w.warps,
         alpha: 1.0,
+        weight_load: weight_load(),
         ..Default::default()
+    }
+}
+
+/// One output, or several (`desc.outputs`), by the kernel that reads the matrix's packing.
+#[inline]
+fn run_packed(
+    w: &PackedFp16M8,
+    desc: &OnecatGemmFp16M8PackedDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    match &w.packing {
+        Some(p) => ops_linear::gemm_dense_packed(&p.spec(), desc, stream),
+        None if desc.outputs.is_null() => ops_linear::gemm_fp16_m8_packed(desc, stream),
+        None => ops_linear::gemm_fp16_m8_packed_split(desc, stream),
     }
 }
 
@@ -378,7 +498,7 @@ pub(super) fn forward_m8_packed(
     m: i32,
     stream: OnecatStream,
 ) -> Result<()> {
-    ops_linear::gemm_fp16_m8_packed(&m8_base_desc(w, a, c, m), stream)
+    run_packed(w, &m8_base_desc(w, a, c, m), stream)
 }
 
 /// Runs `onecat_gemm_fp16_m8_packed` with fused Clamped-ReLU^2 epilogue for `1 <= m <= 32`.
@@ -393,7 +513,7 @@ pub(super) fn forward_m8_packed_relu2(
 ) -> Result<()> {
     let mut desc = m8_base_desc(w, a, c, m);
     desc.clamp_limit = if clamp_limit > 0.0 { clamp_limit } else { -1.0 };
-    ops_linear::gemm_fp16_m8_packed(&desc, stream)
+    run_packed(w, &desc, stream)
 }
 
 /// Runs `onecat_gemm_fp16_m8_packed` writing FP32 output (e.g. exact router logits) for `1 <= m <= 32`.
@@ -407,7 +527,7 @@ pub(super) fn forward_m8_packed_fp32(
 ) -> Result<()> {
     let mut desc = m8_base_desc(w, a, c, m);
     desc.out_fp32 = 1;
-    ops_linear::gemm_fp16_m8_packed(&desc, stream)
+    run_packed(w, &desc, stream)
 }
 
 /// Runs `onecat_gemm_fp16_m8_packed` with FP16 `beta` accumulation & strided input rows (`lda`).
@@ -425,7 +545,7 @@ pub(super) fn forward_m8_packed_beta_strided(
     let mut desc = m8_base_desc(w, a, c, m);
     desc.beta = beta;
     desc.a_row_stride = a_row_stride;
-    ops_linear::gemm_fp16_m8_packed(&desc, stream)
+    run_packed(w, &desc, stream)
 }
 
 /// Runs fused dual-input `onecat_gemm_fp16_m8_packed` (`C = A0 @ W0^T + A1 @ W1^T` in full FP32
@@ -448,7 +568,7 @@ pub(super) fn forward_m8_packed_dual_a(
     desc.k0 = k0;
     desc.k1 = k1;
     desc.a1_row_stride = a1_row_stride;
-    ops_linear::gemm_fp16_m8_packed(&desc, stream)
+    run_packed(w, &desc, stream)
 }
 
 /// Runs fused multi-output `onecat_gemm_fp16_m8_packed_split` (`<= 5` outputs) for `1 <= m <= 32`.
@@ -531,9 +651,10 @@ pub(super) fn forward_m8_packed_split_dual_a_relu2(
         out_fp32: out_fp32_mask,
         a1: a1.as_ptr(),
         k0: split_a_n,
+        weight_load: weight_load(),
         ..Default::default()
     };
-    ops_linear::gemm_fp16_m8_packed_split(&desc, stream)
+    run_packed(w, &desc, stream)
 }
 
 fn static_m8_flags(d: StaticM8Dims) -> (bool, bool, usize) {
@@ -556,37 +677,56 @@ fn static_m8_flags(d: StaticM8Dims) -> (bool, bool, usize) {
 pub(super) fn estimate_static_m8_bytes(weights: &Mistral5Weights, d: StaticM8Dims) -> usize {
     let (gate_ok, sw1_ok, dsa_total_n) = static_m8_flags(d);
     let row_b = (d.hidden as usize) * 2;
+    let dense = &weights.dense;
+    let room = |parts: &[(i32, i32)], k: i32| -> usize {
+        pick_m8_geom(parts.iter().map(|p| p.0).sum(), k)
+            .map_or(0, |(tile, _)| Dense::room(parts, k, tile))
+    };
     let lin = |w: &LinearWeight| -> usize {
-        if let LinearWeight::Fp16 { n, k, .. } = *w
-            && pick_m8_geom(n, k).is_some()
-        {
-            (n as usize) * (k as usize) * 2
-        } else {
-            0
+        match *w {
+            LinearWeight::Fp16 { weight, n, k } => room(&[(n, dense.bits(weight))], k),
+            _ => 0,
         }
     };
+    let stored = |w: &LinearWeight| -> usize {
+        match *w {
+            LinearWeight::Fp16 { n, k, .. } => room(&[(n, 16)], k),
+            _ => 0,
+        }
+    };
+    let rows = |w: &LinearWeight| lin(w).saturating_add(dense.bytes_of(w));
+    let plain = dense.bits(DevicePtr::null());
     let dsa_b = |dsa: &Mistral5DsaWeights| -> usize {
-        let f = if pick_m8_geom(dsa_total_n as i32, d.hidden).is_some() {
-            dsa_total_n * row_b
-        } else {
-            0
-        };
-        f.saturating_add(lin(&dsa.indexer.wq_b))
-            .saturating_add(lin(&dsa.o_proj))
+        let qkv = d.dsa_q_dim + d.dsa_kv_dim;
+        let f = room(
+            &[
+                (qkv, dense.bits(DevicePtr::from_buf(&dsa.wqkv))),
+                (dsa_total_n as i32 - qkv, plain),
+            ],
+            d.hidden,
+        );
+        f.saturating_add(rows(&dsa.indexer.wq_b))
+            .saturating_add(rows(&dsa.o_proj))
     };
     let moe_b = |m: &Mistral5LatentMoEWeights| -> usize {
         let mut s = if gate_ok && !m.gate_weight.is_null() {
-            (d.num_experts as usize) * row_b
+            room(&[(d.num_experts, plain)], d.hidden)
         } else {
             0
         };
         if sw1_ok {
             s = s.saturating_add(lin(&m.shared_w1));
         }
-        if let Some((n, _, _, k_pad)) = shared_up_k_pad(&m.shared_w2, &m.up_proj) {
-            s.saturating_add((n as usize) * (k_pad as usize) * 2)
+        if let Some((n, k0, _, k_pad)) = shared_up_k_pad(&m.shared_w2, &m.up_proj)
+            && let LinearWeight::Fp16 { weight, .. } = m.shared_w2
+        {
+            let eight = if dense.bits(weight) == 8 { 8 } else { 16 };
+            // Inputs beside each other: the same sum with rows and inputs exchanged, and the headers of n rows.
+            let bytes = (n as usize) * ((k0 * eight + (k_pad - k0) * 16) as usize) / 8;
+            s.saturating_add(bytes)
+                .saturating_add(if eight == 8 { (n as usize) * 128 } else { 0 })
         } else {
-            s.saturating_add(lin(&m.up_proj))
+            s.saturating_add(stored(&m.up_proj))
                 .saturating_add(lin(&m.shared_w2))
         }
     };
@@ -595,24 +735,20 @@ pub(super) fn estimate_static_m8_bytes(weights: &Mistral5Weights, d: StaticM8Dim
         est = est.saturating_add(match &b.mixer {
             Mistral5MixerWeights::Gdp(g) => {
                 let g_n = (g.wqkv_gate.len() / row_b) as i32;
-                let w = if pick_m8_geom(g_n, d.hidden).is_some() {
-                    g.wqkv_gate.len()
-                } else {
-                    0
-                };
-                w.saturating_add(lin(&g.o_proj))
+                let w = room(&[(g_n, plain)], d.hidden);
+                w.saturating_add(stored(&g.o_proj))
             }
             Mistral5MixerWeights::Dsa(dsa) => dsa_b(dsa),
         });
         est = est.saturating_add(match &b.ffn {
-            Mistral5FfnWeights::Dense(f) => lin(&f.w1).saturating_add(lin(&f.w2)),
+            Mistral5FfnWeights::Dense(f) => rows(&f.w1).saturating_add(rows(&f.w2)),
             Mistral5FfnWeights::LatentMoE(m) => moe_b(m),
             Mistral5FfnWeights::None => 0,
         });
     }
     if let Some(ref mtp) = weights.mtp {
         est = est
-            .saturating_add(lin(&mtp.eh_proj))
+            .saturating_add(rows(&mtp.eh_proj))
             .saturating_add(dsa_b(&mtp.dsa))
             .saturating_add(moe_b(&mtp.moe));
     }
@@ -620,7 +756,7 @@ pub(super) fn estimate_static_m8_bytes(weights: &Mistral5Weights, d: StaticM8Dim
         && weights.lm_head_weight.as_fp16_ptr().is_some()
         && pick_m8_geom(weights.vocab_local, d.hidden).is_some()
     {
-        est = est.saturating_add((weights.vocab_local as usize) * row_b);
+        est = est.saturating_add(room(&[(weights.vocab_local, plain)], d.hidden));
     }
     est
 }
@@ -644,6 +780,7 @@ pub(super) fn pack_mistral5_static_m8(
     rank: usize,
     stream: OnecatStream,
 ) -> Result<()> {
+    read_switches()?;
     if tp_size > 1 {
         return Ok(());
     }
@@ -670,6 +807,7 @@ pub(super) fn pack_mistral5_static_m8_unchecked(
         && weights.lm_head_weight.as_fp16_ptr().is_some()
         && pick_m8_geom(weights.vocab_local, d.hidden).is_some();
 
+    let dense = &weights.dense;
     let d_zero_pad = sess.alloc_zeroed(16 * row_b, stream)?;
     let mut d_kconcat_tmp: Option<DeviceBuffer> = None;
     let mut packed_count = 0usize;
@@ -677,12 +815,13 @@ pub(super) fn pack_mistral5_static_m8_unchecked(
     let record = |opt: Option<&PackedFp16M8>, pc: &mut usize, pb: &mut usize| {
         if let Some(p) = opt {
             *pc += 1;
-            *pb += p.buf.len();
+            *pb += p.buf.len() + p.eight.as_ref().map_or(0, Mxfp8Rows::bytes);
         }
     };
     let pack_dsa = |dsa: &mut Mistral5DsaWeights, pc: &mut usize, pb: &mut usize| -> Result<()> {
         dsa.wqkv_idx_m8 = pack_dsa_fused(
             sess,
+            dense,
             dsa,
             d.dsa_q_dim,
             d.dsa_kv_dim,
@@ -693,47 +832,54 @@ pub(super) fn pack_mistral5_static_m8_unchecked(
             stream,
         )?;
         record(dsa.wqkv_idx_m8.as_ref().map(|f| &f.weight), pc, pb);
-        dsa.indexer.wq_b_m8 = pack_m8_linear(sess, &dsa.indexer.wq_b, stream)?;
-        dsa.o_proj_m8 = pack_m8_linear(sess, &dsa.o_proj, stream)?;
+        dsa.indexer.wq_b_m8 = pack_dense_rows(sess, dense, &dsa.indexer.wq_b, stream)?;
+        dsa.o_proj_m8 = pack_dense_rows(sess, dense, &dsa.o_proj, stream)?;
         record(dsa.indexer.wq_b_m8.as_ref(), pc, pb);
         record(dsa.o_proj_m8.as_ref(), pc, pb);
         Ok(())
     };
-    let mut pack_moe = |m: &mut Mistral5LatentMoEWeights,
-                        pc: &mut usize,
-                        pb: &mut usize|
-     -> Result<()> {
-        if gate_ok && !m.gate_weight.is_null() {
-            m.gate_m8 = pack_m8_single(sess, m.gate_weight, d.num_experts, d.hidden, stream)?;
-        }
-        if sw1_static_ok {
-            m.shared_w1_m8 = pack_m8_linear(sess, &m.shared_w1, stream)?;
-        }
-        m.shared_up_m8 =
-            pack_m8_k_concat_linear(sess, &m.shared_w2, &m.up_proj, &mut d_kconcat_tmp, stream)?;
-        if m.shared_up_m8.is_none() {
-            m.up_proj_m8 = pack_m8_linear(sess, &m.up_proj, stream)?;
-            m.shared_w2_m8 = pack_m8_linear(sess, &m.shared_w2, stream)?;
-        }
-        for p in [
-            &m.gate_m8,
-            &m.shared_w1_m8,
-            &m.shared_up_m8,
-            &m.up_proj_m8,
-            &m.shared_w2_m8,
-        ] {
-            record(p.as_ref(), pc, pb);
-        }
-        Ok(())
-    };
+    let mut pack_moe =
+        |m: &mut Mistral5LatentMoEWeights, pc: &mut usize, pb: &mut usize| -> Result<()> {
+            if gate_ok && !m.gate_weight.is_null() {
+                m.gate_m8 =
+                    pack_m8_single(sess, dense, m.gate_weight, d.num_experts, d.hidden, stream)?;
+            }
+            if sw1_static_ok {
+                m.shared_w1_m8 = pack_m8_linear(sess, dense, &m.shared_w1, stream)?;
+            }
+            m.shared_up_m8 = pack_m8_k_concat_linear(
+                sess,
+                dense,
+                &m.shared_w2,
+                &m.up_proj,
+                &mut d_kconcat_tmp,
+                stream,
+            )?;
+            if m.shared_up_m8.is_none() {
+                // This launch adds to its output, which only the 16-bit kernel does.
+                m.up_proj_m8 = pack_m8_linear(sess, &Dense::as_stored(), &m.up_proj, stream)?;
+                m.shared_w2_m8 = pack_m8_linear(sess, dense, &m.shared_w2, stream)?;
+            }
+            for p in [
+                &m.gate_m8,
+                &m.shared_w1_m8,
+                &m.shared_up_m8,
+                &m.up_proj_m8,
+                &m.shared_w2_m8,
+            ] {
+                record(p.as_ref(), pc, pb);
+            }
+            Ok(())
+        };
 
     for b in &mut weights.blocks {
         match &mut b.mixer {
             Mistral5MixerWeights::Gdp(g) => {
                 let gdp_n = (g.wqkv_gate.len() / row_b) as i32;
                 let wptr = DevicePtr::from_buf(&g.wqkv_gate);
-                g.wqkv_gate_m8 = pack_m8_single(sess, wptr, gdp_n, d.hidden, stream)?;
-                g.o_proj_m8 = pack_m8_linear(sess, &g.o_proj, stream)?;
+                g.wqkv_gate_m8 = pack_m8_single(sess, dense, wptr, gdp_n, d.hidden, stream)?;
+                // 384 inputs: 12 bits were no shorter on a card (10.7 us against 10.3 at 4 rows).
+                g.o_proj_m8 = pack_m8_linear(sess, &Dense::as_stored(), &g.o_proj, stream)?;
                 for p in [&g.wqkv_gate_m8, &g.o_proj_m8] {
                     record(p.as_ref(), &mut packed_count, &mut packed_bytes);
                 }
@@ -742,8 +888,8 @@ pub(super) fn pack_mistral5_static_m8_unchecked(
         }
         match &mut b.ffn {
             Mistral5FfnWeights::Dense(f) => {
-                f.w1_m8 = pack_m8_linear(sess, &f.w1, stream)?;
-                f.w2_m8 = pack_m8_linear(sess, &f.w2, stream)?;
+                f.w1_m8 = pack_dense_rows(sess, dense, &f.w1, stream)?;
+                f.w2_m8 = pack_dense_rows(sess, dense, &f.w2, stream)?;
                 for p in [&f.w1_m8, &f.w2_m8] {
                     record(p.as_ref(), &mut packed_count, &mut packed_bytes);
                 }
@@ -753,7 +899,7 @@ pub(super) fn pack_mistral5_static_m8_unchecked(
         }
     }
     if let Some(ref mut mtp) = weights.mtp {
-        mtp.eh_proj_m8 = pack_m8_linear(sess, &mtp.eh_proj, stream)?;
+        mtp.eh_proj_m8 = pack_dense_rows(sess, dense, &mtp.eh_proj, stream)?;
         record(
             mtp.eh_proj_m8.as_ref(),
             &mut packed_count,
@@ -763,7 +909,8 @@ pub(super) fn pack_mistral5_static_m8_unchecked(
         pack_moe(&mut mtp.moe, &mut packed_count, &mut packed_bytes)?;
     }
     if pack_lm && let Some(lm_ptr) = weights.lm_head_weight.as_fp16_ptr() {
-        weights.lm_head_m8 = pack_m8_single(sess, lm_ptr, weights.vocab_local, d.hidden, stream)?;
+        weights.lm_head_m8 =
+            pack_m8_single(sess, dense, lm_ptr, weights.vocab_local, d.hidden, stream)?;
         record(
             weights.lm_head_m8.as_ref(),
             &mut packed_count,
@@ -775,7 +922,7 @@ pub(super) fn pack_mistral5_static_m8_unchecked(
         info!(
             packed_count,
             packed_mb = format!("{:.1}", (packed_bytes as f64) / (1024.0 * 1024.0)),
-            "packed exact-FP16 M8 HMMA884 decode/verify weights (zero quantization)"
+            "packed M8 HMMA884 decode/verify weights (16 bits unless ONECAT_M5_DENSE8 or ONECAT_M5_DENSE12 is set)"
         );
     }
     Ok(())

@@ -19,6 +19,7 @@ use tracing::info;
 use crate::LinearWeight;
 use crate::blocks::{LmHeadWeight, VocabParallelEmbed, resolve_max_batch};
 
+use super::dense::Dense;
 use super::m8_pack::pack_mistral5_static_m8;
 use super::types::{
     Mistral5BlockSpec, Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5DsaIndexerWeights,
@@ -316,12 +317,14 @@ fn load_gdp_weights(
         o_norm: req_ptr(arena, &format!("{ap}.o_norm.weight"))?.1,
         o_proj: LinearWeight::resolve(arena, &format!("{ap}.wo"))?,
         o_proj_m8: None,
+        o_whole: OnceLock::new(),
     })
 }
 
 fn load_dsa_weights(
     sess: &Session,
     arena: &WeightArena,
+    dense: &mut Dense,
     ap: &str,
     stream: OnecatStream,
 ) -> Result<Mistral5DsaWeights> {
@@ -336,6 +339,12 @@ fn load_dsa_weights(
         "DSA wqkv",
         stream,
     )?;
+    let mut off = 0usize;
+    for name in ["wq", "wk", "wv"] {
+        let (meta, original) = req_ptr(arena, &format!("{ap}.{name}.weight"))?;
+        dense.copied(original, DevicePtr::from_buf_offset(&wqkv, off));
+        off += meta.shape.iter().product::<i64>() as usize * 2;
+    }
     let ip = format!("{ap}.indexer");
     let wk_weights_proj = gpu_concat_fp16_rows(
         sess,
@@ -352,6 +361,7 @@ fn load_dsa_weights(
         wqkv_idx_m8: None,
         o_proj: LinearWeight::resolve(arena, &format!("{ap}.wo"))?,
         o_proj_m8: None,
+        o_whole: OnceLock::new(),
         indexer: Mistral5DsaIndexerWeights {
             q_input_norm_w: req_ptr(arena, &format!("{ip}.q_input_norm.weight"))?.1,
             q_input_norm_b: opt_ptr(arena, &format!("{ip}.q_input_norm.bias")),
@@ -548,6 +558,7 @@ fn load_latent_moe_weights(
         router_biases: opt_fp32_ptr(arena, &format!("{prefix}.router_biases"))?,
         down_proj: LinearWeight::resolve(arena, &format!("{prefix}.routed_expert_down_proj"))?,
         down_rep_cache: OnceLock::new(),
+        row_ffn: OnceLock::new(),
         routed_norm: req_ptr(arena, &format!("{prefix}.routed_expert_norm.weight"))?.1,
         up_proj: LinearWeight::resolve(arena, &format!("{prefix}.routed_expert_up_proj"))?,
         up_proj_m8: None,
@@ -570,6 +581,7 @@ fn load_latent_moe_weights(
 fn load_mtp_weights(
     sess: &Session,
     arena: &WeightArena,
+    dense: &mut Dense,
     plan: &SM70ExecutionPlan,
     scratch: &mut PrepackScratch,
     stream: OnecatStream,
@@ -596,7 +608,7 @@ fn load_mtp_weights(
         eh_proj: LinearWeight::resolve(arena, "mtp.eh_proj")?,
         eh_proj_m8: None,
         attn_norm: req_ptr(arena, "mtp.layers.0.attention_norm.weight")?.1,
-        dsa: load_dsa_weights(sess, arena, "mtp.layers.0.attention", stream)?,
+        dsa: load_dsa_weights(sess, arena, dense, "mtp.layers.0.attention", stream)?,
         ffn_norm,
         moe: load_latent_moe_weights(sess, arena, "mtp.layers.0", true, scratch, stream)?,
     }))
@@ -611,6 +623,7 @@ pub(super) fn load_mistral5_weights(
     rank: usize,
     stream: OnecatStream,
 ) -> Result<Mistral5Weights> {
+    super::layers::init_prompt_gemm();
     let tp_size = plan.tp_size.max(1);
     let (vocab_size, hidden_size) = (model_cfg.vocab_size as i32, model_cfg.hidden_size as i32);
     let wide_streams = model_cfg.wide_residual_streams.max(1);
@@ -632,7 +645,7 @@ pub(super) fn load_mistral5_weights(
         tp_size,
     )?;
     let mtp_cap = if plan.mtp_steps > 0 {
-        plan.mtp_steps.clamp(1, 3)
+        super::kstop::reserved_steps(plan)
     } else {
         0
     };
@@ -670,6 +683,7 @@ pub(super) fn load_mistral5_weights(
         bail!("Mistral5 missing lm_head.weight / output.weight and tie_word_embeddings=false");
     };
 
+    let mut dense = Dense::prepare(sess, &arena, rank, stream)?;
     let mut scratch = PrepackScratch { buf: None };
     let mut loaded_blocks = Vec::with_capacity(blocks.len());
     let (mut gdp_n, mut dsa_n, mut dense_n, mut moe_n) = (0usize, 0usize, 0usize, 0usize);
@@ -688,6 +702,7 @@ pub(super) fn load_mistral5_weights(
             Mistral5MixerWeights::Dsa(load_dsa_weights(
                 sess,
                 &arena,
+                &mut dense,
                 &format!("{mp}.attention"),
                 stream,
             )?)
@@ -735,6 +750,7 @@ pub(super) fn load_mistral5_weights(
                         w1_m8: None,
                         w2,
                         w2_m8: None,
+                        whole: OnceLock::new(),
                     }),
                 )
             }
@@ -753,7 +769,7 @@ pub(super) fn load_mistral5_weights(
         });
     }
 
-    let mtp = load_mtp_weights(sess, &arena, plan, &mut scratch, stream)?;
+    let mtp = load_mtp_weights(sess, &arena, &mut dense, plan, &mut scratch, stream)?;
     ops_mem::stream_sync(stream)?;
     drop(scratch);
 
@@ -789,6 +805,7 @@ pub(super) fn load_mistral5_weights(
         vocab_offset,
         blocks: loaded_blocks,
         mtp,
+        dense,
     };
     pack_mistral5_static_m8(sess, &mut weights, model_cfg, tp_size, rank, stream)?;
     Ok(weights)

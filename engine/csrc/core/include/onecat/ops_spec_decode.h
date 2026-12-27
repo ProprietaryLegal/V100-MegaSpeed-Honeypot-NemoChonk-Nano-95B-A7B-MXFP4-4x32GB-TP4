@@ -143,11 +143,78 @@ OnecatStatus onecat_mtp_prep_sync(const int32_t* sync_meta,
                                   int32_t total_toks, int32_t eff_b,
                                   OnecatStream stream);
 
+// Single draft. FP16 scores[65536], 1024 B workspace, out[slots][2] FP32.
+OnecatStatus onecat_mtp_draft_mass(
+    const void* scores, const int32_t* token, int32_t offset, void* workspace,
+    void* out, const int32_t* slot, int32_t slots, OnecatStream stream);
+// TP4 gathered pairs[4][k][2]. Mark only the match IDs, never embedding IDs.
+OnecatStatus onecat_mtp_live_prefix(
+    const float* pairs, int32_t* drafts, int32_t* drops, int32_t k,
+    float threshold, bool observe, OnecatStream stream);
+
 OnecatStatus onecat_mtp_greedy_prep_sync(const int32_t* round_meta,
                                          const int32_t* round_out,
                                          int32_t* sync_meta,
                                          int32_t draft_out_cap, int32_t eff_b,
                                          int32_t k, OnecatStream stream);
+
+// Shared-noise choice (kernels/spec_decode/shared_noise_rule.h). A row's word is fixed by the sequence's seed, the
+// place the word will have and the scores; drafter and model that choose by it agree wherever their scores do.
+typedef struct OnecatSharedNoiseSeq {
+  uint64_t seed;
+  float temperature;  // <= 0: the best word
+  float min_p;        // <= 0: off
+  float top_p;        // outside (0, 1): off
+  int32_t top_k;      // <= 0: off
+} OnecatSharedNoiseSeq;
+
+typedef struct OnecatSharedNoiseDesc {
+  const void* logits;                // [num_rows, vocab_local] FP16, this card's words
+  const OnecatSharedNoiseSeq* seqs;  // [num_rows / rows_per_seq]
+  const int32_t* positions;          // [num_rows]; a row chooses the word of place positions[r] + place_ahead
+  void* peaks;                       // [num_rows] 8 bytes, written by _peak: this card's best
+  const void* all_peaks;             // [shards, num_rows] 8 bytes, the same of every card
+  void* boxes;                       // [num_rows, 256] 16 bytes, written by _count: this card's histogram
+  const void* all_boxes;             // [2, shards, num_rows, 256] 16 bytes: wide histograms, then narrow ones
+  void* cuts;                        // [num_rows] 32 bytes, kept from one _count to the next and to _draw
+  float* out_scores;                 // [num_rows] this card's best drawn score, for the argmax over the cards
+  int32_t* out_ids;                  // [num_rows] and its word
+  int32_t num_rows;
+  int32_t rows_per_seq;
+  int32_t vocab_local;
+  int32_t vocab_offset;
+  int32_t shards;
+  int32_t shard;
+  int32_t place_ahead;
+  int32_t counts;                    // _count: which one this is (0, 1, 2). _draw: how many there were (0 to 3)
+} OnecatSharedNoiseDesc;
+
+// peak, exchange, [count, exchange] x (0: no top-k or top-p; 2: one of them; 3: both), draw, argmax over the cards.
+OnecatStatus onecat_shared_noise_peak(const OnecatSharedNoiseDesc* desc, OnecatStream stream);
+OnecatStatus onecat_shared_noise_count(const OnecatSharedNoiseDesc* desc, OnecatStream stream);
+OnecatStatus onecat_shared_noise_draw(const OnecatSharedNoiseDesc* desc, OnecatStream stream);
+
+// Drafts with noise of their own, checked by their chances on the cards. A draft step: peak, exchange, [count,
+// exchange], onecat_draft_draw, argmax over the cards. The check: the same up to the counts on the model's rows, then
+// onecat_draft_weigh, exchange of the three kinds of chances, onecat_draft_judge, argmax over the cards.
+typedef struct OnecatDraftCheckDesc {
+  OnecatSharedNoiseDesc rows;   // _draw: one step's draft rows, `width` of them. Else the model's rows, steps + 1 a sequence.
+                                // `positions` are the model rows' in both, [sequences, steps + 1]: a draft takes the
+                                // place of the row that checks it
+  const void* draft_logits;     // [steps, width, vocab_local] FP16, what the drafts were drawn from
+  void* draft_cuts;             // [steps, width] 32 bytes, written by _draw
+  void* draft_masses;           // [steps, width] 8 bytes, written by _draw
+  const int32_t* drafts;        // [sequences, steps]
+  void* chances;                // [3, num_rows] 8 bytes, written by _weigh
+  const void* all_chances;      // [3, shards, num_rows] 8 bytes, the same of every card
+  int32_t width;
+  int32_t steps;
+  int32_t step;                 // _draw: which one
+} OnecatDraftCheckDesc;
+
+OnecatStatus onecat_draft_draw(const OnecatDraftCheckDesc* desc, OnecatStream stream);
+OnecatStatus onecat_draft_weigh(const OnecatDraftCheckDesc* desc, OnecatStream stream);
+OnecatStatus onecat_draft_judge(const OnecatDraftCheckDesc* desc, OnecatStream stream);
 
 OnecatStatus onecat_mtp_compact_sync_rows(
     void* q_inout, void* gate_inout, void* residual_inout,

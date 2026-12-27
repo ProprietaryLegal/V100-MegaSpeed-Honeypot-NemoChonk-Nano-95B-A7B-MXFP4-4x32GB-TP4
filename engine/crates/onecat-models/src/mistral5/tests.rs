@@ -530,3 +530,130 @@ fn only_the_last_row_of_a_finished_prompt_goes_through_the_draft_layer() {
     // A step that asks for no logits names no rows.
     assert_eq!(finished_prompts((1, 4096), &[false], &[0], &[], 24), []);
 }
+
+#[test]
+fn the_shared_noise_switch_is_zero_one_or_two() {
+    use super::buffers::SampledRounds::{CheckedDrafts, OnHost, SharedNoise};
+    let read = super::buffers::shared_noise_switch;
+    assert_eq!(read(None).expect("unset is off"), OnHost);
+    assert_eq!(read(Some("0")).expect("0 is off"), OnHost);
+    assert_eq!(read(Some("1")).expect("1 is on"), SharedNoise);
+    assert_eq!(read(Some("2")).expect("2 is on"), CheckedDrafts);
+    assert!(read(Some("3")).is_err());
+    assert!(read(Some("true")).is_err());
+    assert!(read(Some("")).is_err());
+}
+
+#[test]
+fn the_sampled_switch_is_zero_or_one_and_goes_alone() {
+    use super::buffers::SampledRounds::{CheckedDrafts, OnHost, SharedNoise};
+    let read = super::buffers::word_lists_switch;
+    assert!(!read(None, OnHost).expect("unset is off"));
+    assert!(!read(Some("0"), CheckedDrafts).expect("off beside another way"));
+    assert!(read(Some("1"), OnHost).expect("1 is on"));
+    for other in [SharedNoise, CheckedDrafts] {
+        assert!(read(Some("1"), other).is_err());
+    }
+    for wrong in ["2", "true", ""] {
+        assert!(read(Some(wrong), OnHost).is_err());
+    }
+}
+
+#[test]
+fn rounds_with_word_lists_replay_graphs_and_draw_every_draft_in_the_round() {
+    use super::types::MtpDraw::{Best, SharedNoise, WordLists};
+    assert!(WordLists.drafts_in_graph() && WordLists.first_draft_in_round());
+    assert!(WordLists.keeps_by_chance() && !SharedNoise.keeps_by_chance());
+    assert_ne!(WordLists.draft_graphs(), Best.draft_graphs());
+    assert_ne!(WordLists.sync_graphs(), Best.sync_graphs());
+}
+
+#[test]
+fn checked_drafts_leave_the_graph_only_for_histograms_and_draw_their_first_in_the_round() {
+    use super::types::MtpDraw::{Best, CheckedDrafts, SharedNoise};
+    use crate::blocks::Histograms;
+    assert!(CheckedDrafts(Histograms::None).drafts_in_graph());
+    assert!(!CheckedDrafts(Histograms::Two).drafts_in_graph());
+    assert!(!CheckedDrafts(Histograms::Three).drafts_in_graph());
+    assert!(CheckedDrafts(Histograms::Two).first_draft_in_round());
+    for old in [Best, SharedNoise] {
+        assert!(old.drafts_in_graph() && !old.first_draft_in_round());
+    }
+}
+
+#[test]
+fn a_shared_noise_round_never_replays_a_greedy_graph_of_its_own_heads() {
+    use super::types::MtpDraw::{Best, SharedNoise};
+    use crate::{MTP_VERIFY_GRAPH_BASE, spec_graph_key};
+    let mut keys = std::collections::HashSet::new();
+    let bases = [
+        Best.draft_graphs(),
+        Best.sync_graphs(),
+        SharedNoise.draft_graphs(),
+        SharedNoise.sync_graphs(),
+        MTP_VERIFY_GRAPH_BASE,
+    ];
+    for base in bases {
+        for k in 1..=3 {
+            for b in 1..=64 {
+                assert!(
+                    keys.insert(spec_graph_key(base, b, k, 3)),
+                    "{base:#x} {b} {k}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn recording_always_runs_serial_even_without_graphs() {
+    use super::beside::Schedule;
+    for graphs in [true, false] {
+        assert_eq!(Schedule::resolve(true, true, graphs), Schedule::Recording);
+        assert_eq!(Schedule::resolve(false, true, graphs), Schedule::Off);
+    }
+    assert_eq!(Schedule::resolve(true, false, false), Schedule::NoGraph);
+    assert_eq!(Schedule::resolve(true, false, true), Schedule::Overlap);
+    assert_eq!(Schedule::resolve(false, false, true), Schedule::Off);
+}
+
+#[test]
+fn beside_uses_only_the_orders_proven_in_the_paired_replay() {
+    use super::beside::Order;
+    for rows in 0..=65 {
+        let expected = match rows {
+            1..=4 => Some(Order::RouteFirst),
+            8 | 12 => Some(Order::MixerFirst),
+            _ => None,
+        };
+        assert_eq!(Order::for_rows(rows), expected);
+    }
+}
+
+#[test]
+fn beside_split_keeps_the_triple_geometry_and_cannot_overrun_the_pack() {
+    use super::beside::Split;
+    let bytes = (768 + 512 + 1024) * 3072 * 2;
+    let split = Split::checked(2304, 3072, 16, 8, bytes).unwrap();
+    assert_eq!(split.shared_offset(), 7_864_320);
+    assert!(Split::checked(2304, 3072, 16, 8, bytes - 1).is_none());
+    assert!(Split::checked(2304, 3072, 8, 8, bytes).is_none());
+    assert!(Split::checked(2304, 3072, 16, 16, bytes).is_none());
+    assert!(Split::checked(2304, 4096, 16, 8, bytes).is_none());
+    assert!(Split::checked(1280, 3072, 16, 8, bytes).is_none());
+}
+
+#[test]
+fn rows_are_dealt_out_from_256_to_8192_and_never_beside_the_recorder() {
+    use super::moe::deals_rows;
+    let free = !super::record::Recorder::enabled();
+    for (rows, dealt) in [
+        (255, false),
+        (256, free),
+        (4096, free),
+        (8192, free),
+        (8193, false),
+    ] {
+        assert_eq!(deals_rows(rows), dealt, "{rows} rows");
+    }
+}

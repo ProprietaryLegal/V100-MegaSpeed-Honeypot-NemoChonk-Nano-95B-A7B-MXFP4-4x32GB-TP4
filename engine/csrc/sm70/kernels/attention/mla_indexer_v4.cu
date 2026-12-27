@@ -6,6 +6,7 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
 #include "kernels/attention/mla_common.cuh"
+#include "onecat/ops_attention_decode.h"
 #include <atomic>
 
 namespace {
@@ -906,6 +907,7 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
 }  // namespace
 
 #include "kernels/attention/mla_indexer_h4.cuh"
+#include "kernels/attention/mla_indexer_decode.cuh"
 
 #undef MLA_IDX4_MMA_8N8K4
 
@@ -1054,6 +1056,15 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   const int32_t page = desc->page_size_comp;
   if (desc->idx_heads == 4 && (q_layout == 0 || dcp_size <= 1) && !emit_bm &&
       page >= 8 && (page & (page - 1)) == 0 && desc->score_stride % 32 == 0) {
+    if ((desc->q_is_ag_layout & ONECAT_MLA_INDEX_SLIM) && desc->num_rows <= 4 &&
+        desc->ratio == 1 && desc->score_stride % 64 == 0) {
+      const int cols = desc->score_stride / dcp_size + page;
+      const int blocks = std::min(640, 1 + (cols - 1) / kDecodeThreads);
+      mla_index_score_decode_kernel<<<blocks, kDecodeThreads, 0, cu_stream>>>(
+          *desc, idx_dcp_pow2_shift(page), dcp_shift);
+      return onecat::detail::check_cuda(cudaGetLastError(),
+                                        "onecat_attn_mla_index_score_int8_dcp(decode)");
+    }
     const Idx4Grid g =
         idx4_grid(desc->num_rows, desc->score_stride / dcp_size + page);
     mla_index_score_int8_h4_kernel

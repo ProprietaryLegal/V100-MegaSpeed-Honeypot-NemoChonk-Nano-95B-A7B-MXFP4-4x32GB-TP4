@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Clap CLI Argument Definitions (`onecat` subcommands).
 
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -60,6 +61,11 @@ pub(crate) struct SchedulerCliArgs {
     /// pieces; needs --short-prompt-chunk.
     #[arg(long)]
     pub(crate) short_prompt_threshold: Option<usize>,
+    /// Decode rounds after each prefill chunk while another request is generating (1 to 64).
+    /// More rounds keep running answers moving while a long prompt is read, and that prompt takes
+    /// longer. No effect when nothing is generating. Needs --pp 1 and --dp 1.
+    #[arg(long, default_value_t = NonZeroU32::MIN)]
+    pub(crate) decode_rounds_per_chunk: NonZeroU32,
     /// Lockstep Attention Data-Parallel replica groups (`1` = standard TP, `2` = DP2xTP4).
     #[arg(long, default_value_t = 1)]
     pub(crate) dp: usize,
@@ -112,6 +118,7 @@ impl SchedulerCliArgs {
                 self.short_prompt_chunk,
                 self.short_prompt_threshold,
             )?,
+            decode_rounds_per_chunk: self.decode_rounds_per_chunk,
             topology: TopologyConfig {
                 dp_size: self.dp,
                 ep_size: self.ep,

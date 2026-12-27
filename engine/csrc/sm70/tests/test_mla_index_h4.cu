@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "onecat/ops.h"
+#include "onecat/ops_attention_decode.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 
@@ -175,6 +176,11 @@ int run_case(OnecatSession sess, OnecatStream stream, const Case& c) {
     return out.read();
   };
   const std::vector<uint16_t> all = score(0, rows, 0);
+  const auto slim = score(0, rows, ONECAT_MLA_INDEX_SLIM | 0x10);
+  if (slim != all) {
+    std::fprintf(stderr, "[FAIL] %s: compact scorer changed bytes\n", c.name);
+    return 1;
+  }
   const std::vector<int32_t> lb = d_lb.read(), counts = d_counts.read();
 
   size_t wrong = 0, seen = 0, stray = 0, compared = 0;
@@ -259,6 +265,7 @@ int main() {
       {"two rows", {2}, 5003, 16, 4, 0, 1, 64},
       {"three rows", {3}, 700, 16, 4, 3, 1, 64},
       {"four rows", {4}, 9001, 16, 4, 2, 1, 64},
+      {"mixed decode", {1, 2, 1}, 2049, 16, 4, 0, 1, 64},
       {"a block's rows and one", {57}, 3000, 16, 4, 1, 1, 64},
       {"many rows", {229}, 2100, 16, 4, 1, 1, 64},
       {"decode of 24 sequences", decode, 3333, 16, 4, 1, 1, 64},

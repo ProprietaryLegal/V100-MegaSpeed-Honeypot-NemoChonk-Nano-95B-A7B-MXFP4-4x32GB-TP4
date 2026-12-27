@@ -5,7 +5,7 @@
 
 use std::ptr;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::norm_hc as ops_norm;
@@ -15,12 +15,17 @@ use onecat_ops::{
     OnecatGdpStepDesc, OnecatGemmFp16Desc, OnecatRmsNormDesc, OnecatStream, OnecatWideResDesc,
     Session,
 };
+use onecat_plan::config::GdpPrompt;
 
 use crate::GraphCaptureDims;
 use crate::blocks::{LayerCancelPacer, SplitSave, StepCancelContext, require_comm};
 
+use super::dense::forward_dense_rows;
 use super::dsa::DsaLayerArgs;
-use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed, forward_m8_packed_relu2};
+use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed};
+use super::moe::{deals_rows, own_rows, row_mix_enabled};
+use super::packed_switches::slim_push;
+use super::record::Recorder;
 use super::types::{
     Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5ExecView, Mistral5FfnWeights,
     Mistral5GdpWeights, Mistral5MixerWeights, WideResLogits, even_rows,
@@ -59,6 +64,18 @@ pub(super) fn rms_norm_fp16(
     ops_norm::rms_norm_fp16(&desc, stream)
 }
 
+static OWN_GEMM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub(super) fn init_prompt_gemm() {
+    OWN_GEMM.get_or_init(|| {
+        let on = std::env::var_os("ONECAT_M5_OWN_GEMM").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("ONECAT_M5_OWN_GEMM=1 enabled for 4096x512x3072 FP32 prompt router");
+        }
+        on
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn gemm_fp16_beta(
@@ -86,6 +103,9 @@ pub(super) fn gemm_fp16_beta(
         accumulate_fp32: true,
         ..Default::default()
     };
+    if out_fp32 && (m, n, k) == (4096, 512, 3072) && beta == 0.0 && OWN_GEMM.get() == Some(&true) {
+        return ops_linear::gemm_fp16_prompt_router(sess, &desc, stream);
+    }
     ops_linear::gemm_fp16(sess, &desc, stream)
 }
 
@@ -221,8 +241,52 @@ impl Mistral5ExecView<'_> {
         ops_norm::wide_res_write_read_rmsnorm_fp16(&desc, stream)
     }
 
+    /// The residual step between a mixer and a feed-forward layer that both go by rows: the update is complete in this rank's own
+    /// rows and only those rows of `reads` are wanted, so nothing crosses the links.
+    fn wide_res_own_step(
+        &self,
+        write_conn: WideResLogits,
+        update: DevicePtr,
+        reads: &WideReadPair,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let sh = self.shared;
+        let h = sh.ctx.hidden_size;
+        let (first, own, _) = own_rows(num_tokens, sh.ctx.tp_size, sh.ctx.rank);
+        ensure!(
+            own > 0 && reads.r2.is_null(),
+            "own-row residual step: {own} rows"
+        );
+        let at = first as usize * h as usize * 2;
+        let streams =
+            DeviceMutPtr::from_buf(&self.scratch.d_streams).byte_add(at * sh.wide_streams as usize);
+        let desc = OnecatWideResDesc {
+            streams_in: streams.as_const().as_ptr(),
+            streams_out: streams.as_mut_ptr(),
+            update: update.byte_add(at).as_ptr(),
+            extra_update: ptr::null(),
+            write_logit: write_conn.write.as_typed_ptr::<f32>(),
+            retention_logit: write_conn.retention.as_typed_ptr::<f32>(),
+            read_logit1: reads.r1.as_typed_ptr::<f32>(),
+            norm_weight1: reads.nw1.as_ptr(),
+            out1: reads.o1.byte_add(at).as_mut_ptr(),
+            read_logit2: ptr::null(),
+            norm_weight2: ptr::null(),
+            out2: ptr::null_mut(),
+            num_tokens: own,
+            num_streams: sh.wide_streams,
+            hidden_size: h,
+            max_forget: sh.wide_max_forget,
+            eps1: sh.ctx.rms_eps,
+            eps2: sh.ctx.rms_eps,
+        };
+        ops_norm::wide_res_write_read_rmsnorm_fp16(&desc, stream)
+    }
+
     /// Fuses TP2/TP4 NVLink AllReduce directly into Wide Residual write+read+RMSNorm:
     /// - `fuse_ar_decode` (`M <= 64`): 1-stage sentinel-push AllReduce + Wide-Res + RMSNorm
+    /// - `rows`: `ops_comm::ROWS_*` flags, what a prompt exchange may leave out
     /// - `fuse_ar_prefill` (`M > 64`, rounded up to `M % TP == 0`): sequence-parallel RS + 1/TP Wide-Res + RMSNorm + AG
     #[allow(clippy::too_many_arguments)]
     fn wide_res_ar_step(
@@ -234,8 +298,13 @@ impl Mistral5ExecView<'_> {
         num_tokens: i32,
         fuse_ar_decode: bool,
         fuse_ar_prefill: bool,
+        rows: i32,
         stream: OnecatStream,
     ) -> Result<()> {
+        ensure!(
+            rows == 0 || (fuse_ar_prefill && comm.is_some()),
+            "row flags {rows} outside a prompt exchange"
+        );
         if (fuse_ar_decode || fuse_ar_prefill)
             && let Some(c) = comm
         {
@@ -265,7 +334,10 @@ impl Mistral5ExecView<'_> {
                 eps2: eps,
             };
             if fuse_ar_prefill {
-                return ops_comm::prefill_push_rs_wide_res_rmsnorm_ag_fp16(c, &desc, stream);
+                return ops_comm::prefill_wide_res_fp16(c, &desc, rows, sh.wide_direct, stream);
+            }
+            if slim_push() {
+                return ops_comm::push_1stage_wide_res_rmsnorm_fp16_slim(c, &desc, stream);
             }
             return ops_comm::push_1stage_wide_res_rmsnorm_fp16(c, &desc, stream);
         }
@@ -341,59 +413,102 @@ impl Mistral5ExecView<'_> {
             && ar_tokens as usize * h as usize * 2 <= sc.d_hidden.len();
         let fuse_ar = fuse_ar_decode || fuse_ar_prefill;
         let mut mode_a_compacted = false;
+        // A step with a cancel context is a prompt chunk outside a graph: the only kind that can be recorded.
+        let rec = if cancel.is_some() {
+            Recorder::begin(sh.ctx.rank, num_tokens)?
+        } else {
+            Recorder::OFF
+        };
+        let row = h as usize * 2;
         let mut pacer = LayerCancelPacer::new(cancel, num_tokens);
 
+        // Experts by rows (`ONECAT_M5_ROW_FFN`).
+        let by_rows = |b: usize| {
+            fuse_ar_prefill
+                .then(|| sh.weights.blocks.get(b))
+                .flatten()
+                .and_then(|block| self.moe_by_rows(&block.ffn, num_tokens))
+        };
+        // Mixer outputs and dense layers by rows too (`ONECAT_M5_ROW_MIX`).
+        let mix_rows =
+            fuse_ar_prefill && row_mix_enabled() && sh.ctx.tp_size == 4 && deals_rows(num_tokens);
         for b_idx in 0..num_blocks {
             if pacer.before_layer(b_idx)? {
                 return Ok(false);
             }
             let block = &sh.weights.blocks[b_idx];
-            match &block.mixer {
-                Mistral5MixerWeights::Gdp(gdp) => {
-                    let li = block.spec.gdp_layer_idx.ok_or_else(|| {
-                        anyhow::anyhow!("block {b_idx} GDP missing gdp_layer_idx")
-                    })?;
-                    self.forward_gdp_mixer(
-                        sess,
-                        comm,
-                        gdp,
-                        li,
-                        num_seqs,
-                        num_tokens,
-                        out_state_slots,
-                        fuse_ar,
-                        stream,
-                    )?;
-                }
-                Mistral5MixerWeights::Dsa(dsa) => {
-                    let li = block.spec.dsa_layer_idx.ok_or_else(|| {
-                        anyhow::anyhow!("block {b_idx} DSA missing dsa_layer_idx")
-                    })?;
-                    let kv_layer = sh
-                        .dsa_kv
-                        .layers
-                        .get(li)
-                        .ok_or_else(|| anyhow::anyhow!("DSA layer {li} out of bounds"))?;
-                    let dsa_args = DsaLayerArgs {
-                        dsa,
-                        kv_layer,
-                        kv_codec: sh.dsa_kv.kv_codec,
-                        normed_attn: DevicePtr::from_buf(&sc.d_norm1),
-                        block_table: DevicePtr::from_buf(&self.step_io.d_block_table),
-                        token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq),
-                        positions: DevicePtr::from_buf(&self.step_io.d_positions),
-                        seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),
-                        out_attn: DeviceMutPtr::from_buf(&sc.d_update),
-                        num_seqs,
-                        num_tokens,
-                        max_q_len: dims.max_q_len,
-                        max_kv_len: dims.max_kv_len,
-                        max_blocks_per_seq: dims.max_blocks_per_seq,
-                        defer_output_ar: fuse_ar,
-                    };
-                    self.forward_dsa_layer(sess, comm, &dsa_args, &mut mode_a_compacted, stream)?;
-                }
+            let mixer_own = mix_rows
+                && match &block.mixer {
+                    Mistral5MixerWeights::Gdp(gdp) => gdp.o_whole.get().is_some(),
+                    Mistral5MixerWeights::Dsa(dsa) => dsa.o_whole.get().is_some(),
+                };
+            rec.save(b_idx, "mix_in", &sc.d_norm1, row, stream)?;
+            if b_idx == 0 {
+                let streams_row = row * sh.wide_streams as usize;
+                rec.save(b_idx, "streams", &sc.d_streams, streams_row, stream)?;
             }
+            if matches!(block.ffn, Mistral5FfnWeights::LatentMoE(_)) {
+                rec.save(b_idx, "moe_in", &sc.d_norm2, row, stream)?;
+            }
+            let mut mixer = |stream: OnecatStream| -> Result<()> {
+                match &block.mixer {
+                    Mistral5MixerWeights::Gdp(gdp) => {
+                        let li = block.spec.gdp_layer_idx.ok_or_else(|| {
+                            anyhow::anyhow!("block {b_idx} GDP missing gdp_layer_idx")
+                        })?;
+                        self.forward_gdp_mixer(
+                            sess,
+                            comm,
+                            gdp,
+                            li,
+                            num_seqs,
+                            num_tokens,
+                            out_state_slots,
+                            fuse_ar,
+                            mixer_own,
+                            stream,
+                        )?;
+                    }
+                    Mistral5MixerWeights::Dsa(dsa) => {
+                        let li = block.spec.dsa_layer_idx.ok_or_else(|| {
+                            anyhow::anyhow!("block {b_idx} DSA missing dsa_layer_idx")
+                        })?;
+                        let kv_layer = sh
+                            .dsa_kv
+                            .layers
+                            .get(li)
+                            .ok_or_else(|| anyhow::anyhow!("DSA layer {li} out of bounds"))?;
+                        let dsa_args = DsaLayerArgs {
+                            dsa,
+                            kv_layer,
+                            cache: super::dsa::DsaCache::Trunk(sh.dsa_kv.kv_codec),
+                            normed_attn: DevicePtr::from_buf(&sc.d_norm1),
+                            block_table: DevicePtr::from_buf(&self.step_io.d_block_table),
+                            token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq),
+                            positions: DevicePtr::from_buf(&self.step_io.d_positions),
+                            seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),
+                            out_attn: DeviceMutPtr::from_buf(&sc.d_update),
+                            num_seqs,
+                            num_tokens,
+                            max_q_len: dims.max_q_len,
+                            max_kv_len: dims.max_kv_len,
+                            max_blocks_per_seq: dims.max_blocks_per_seq,
+                            out_by_rows: mixer_own,
+                            defer_output_ar: fuse_ar,
+                        };
+                        self.forward_dsa_layer(
+                            sess,
+                            comm,
+                            &dsa_args,
+                            &mut mode_a_compacted,
+                            stream,
+                        )?;
+                        let picks_row = sh.dsa_topk as usize * 4;
+                        rec.save(b_idx, "picks", &sc.d_idx_topk, picks_row, stream)?;
+                    }
+                }
+                rec.save(b_idx, "mix_part", &sc.d_update, row, stream)
+            };
 
             let next_reads = if b_idx + 1 < num_blocks {
                 self.block_pre_read(&sh.weights.blocks[b_idx + 1])
@@ -405,7 +520,24 @@ impl Mistral5ExecView<'_> {
                 )
             };
             let upd = DevicePtr::from_buf(&sc.d_update);
+            let mine = by_rows(b_idx);
+            let dense_whole = match &block.ffn {
+                Mistral5FfnWeights::Dense(dense) if mix_rows => dense.whole.get(),
+                _ => None,
+            };
+            let ffn_own = mine.is_some() || dense_whole.is_some();
+            let mixer_flag = if mixer_own {
+                ops_comm::ROWS_UPDATE_OWN
+            } else {
+                0
+            };
+            let shortcut_own = if by_rows(b_idx + 1).is_some() && !next_reads.r2.is_null() {
+                ops_comm::ROWS_OUT2_OWN
+            } else {
+                0
+            };
             if matches!(block.ffn, Mistral5FfnWeights::None) {
+                mixer(stream)?;
                 self.wide_res_ar_step(
                     comm,
                     block.attn_conn,
@@ -414,6 +546,7 @@ impl Mistral5ExecView<'_> {
                     num_tokens,
                     fuse_ar_decode,
                     fuse_ar_prefill,
+                    shortcut_own | mixer_flag,
                     stream,
                 )?;
             } else {
@@ -425,39 +558,95 @@ impl Mistral5ExecView<'_> {
                     block.ffn_norm,
                     DeviceMutPtr::from_buf(&sc.d_norm1),
                 );
-                self.wide_res_ar_step(
-                    comm,
-                    block.attn_conn,
-                    upd,
-                    &ffn_r,
-                    num_tokens,
-                    fuse_ar_decode,
-                    fuse_ar_prefill,
-                    stream,
-                )?;
-                match &block.ffn {
-                    Mistral5FfnWeights::Dense(dense) => {
-                        self.forward_dense_ffn(sess, comm, dense, num_tokens, fuse_ar, stream)?;
-                    }
-                    Mistral5FfnWeights::LatentMoE(moe) => {
-                        let sc_in = if moe.shortcut_read_logit.is_null() {
-                            DevicePtr::from_buf(&sc.d_norm1)
-                        } else {
-                            DevicePtr::from_buf(&sc.d_norm2)
-                        };
-                        self.forward_latent_moe(
-                            sess,
-                            comm,
-                            moe,
-                            DevicePtr::from_buf(&sc.d_norm1),
-                            sc_in,
-                            DeviceMutPtr::from_buf(&sc.d_update),
+                let mut mixer_and_read = |stream: OnecatStream| -> Result<()> {
+                    mixer(stream)?;
+                    if mixer_own && ffn_own {
+                        return self.wide_res_own_step(
+                            block.attn_conn,
+                            upd,
+                            &ffn_r,
                             num_tokens,
-                            fuse_ar,
                             stream,
-                        )?;
+                        );
                     }
-                    Mistral5FfnWeights::None => {}
+                    self.wide_res_ar_step(
+                        comm,
+                        block.attn_conn,
+                        upd,
+                        &ffn_r,
+                        num_tokens,
+                        fuse_ar_decode,
+                        fuse_ar_prefill,
+                        mixer_flag | if ffn_own { ops_comm::ROWS_OUT1_OWN } else { 0 },
+                        stream,
+                    )
+                };
+                if fuse_ar_decode
+                    && sc.beside.is_some()
+                    && stream == sess.compute_stream()
+                    && let Some(job) = self.beside_job(block, comm, num_tokens)
+                {
+                    self.forward_beside(job, || mixer_and_read(stream), stream)?;
+                } else if let (Some(beside), Some(rows), Some(c)) = (&sc.row_beside, mine, comm)
+                    && mixer_own
+                    && !rows.0.shortcut_read_logit.is_null()
+                {
+                    self.forward_beside_rows(
+                        sess,
+                        c,
+                        beside,
+                        rows,
+                        mixer_and_read,
+                        num_tokens,
+                        stream,
+                    )?;
+                } else {
+                    mixer_and_read(stream)?;
+                    rec.save(b_idx, "ffn_in", &sc.d_norm1, row, stream)?;
+                    match &block.ffn {
+                        Mistral5FfnWeights::Dense(dense) => {
+                            if let Some(whole) = dense_whole {
+                                self.forward_dense_rows(sess, whole, num_tokens, stream)?;
+                            } else {
+                                self.forward_dense_ffn(
+                                    sess, comm, dense, num_tokens, fuse_ar, stream,
+                                )?;
+                            }
+                        }
+                        Mistral5FfnWeights::LatentMoE(moe) => {
+                            let sc_in = if moe.shortcut_read_logit.is_null() {
+                                DevicePtr::from_buf(&sc.d_norm1)
+                            } else {
+                                DevicePtr::from_buf(&sc.d_norm2)
+                            };
+                            if let (Some(rows), Some(c)) = (mine, comm) {
+                                let input = DevicePtr::from_buf(&sc.d_norm1);
+                                let out = DeviceMutPtr::from_buf(&sc.d_update);
+                                self.forward_moe_rows(
+                                    sess, c, rows, input, sc_in, out, num_tokens, stream,
+                                )?;
+                            } else {
+                                self.forward_latent_moe(
+                                    sess,
+                                    comm,
+                                    moe,
+                                    DevicePtr::from_buf(&sc.d_norm1),
+                                    sc_in,
+                                    DeviceMutPtr::from_buf(&sc.d_update),
+                                    num_tokens,
+                                    fuse_ar,
+                                    stream,
+                                )?;
+                            }
+                            let (k4, lat) = (sh.top_k as usize * 4, sh.moe_latent_dim as usize * 2);
+                            rec.save(b_idx, "latent_in", &sc.d_latent_full, lat, stream)?;
+                            rec.save(b_idx, "top_ids", &sc.d_topk_ids, k4, stream)?;
+                            rec.save(b_idx, "top_weights", &sc.d_topk_weights, k4, stream)?;
+                            rec.save(b_idx, "latent_out", &sc.d_moe_out, lat, stream)?;
+                        }
+                        Mistral5FfnWeights::None => {}
+                    }
+                    rec.save(b_idx, "ffn_part", &sc.d_update, row, stream)?;
                 }
                 self.wide_res_ar_step(
                     comm,
@@ -467,6 +656,12 @@ impl Mistral5ExecView<'_> {
                     num_tokens,
                     fuse_ar_decode,
                     fuse_ar_prefill,
+                    shortcut_own
+                        | if ffn_own {
+                            ops_comm::ROWS_UPDATE_OWN
+                        } else {
+                            0
+                        },
                     stream,
                 )?;
             }
@@ -486,6 +681,7 @@ impl Mistral5ExecView<'_> {
         num_tokens: i32,
         out_state_slots: Option<DevicePtr>,
         defer_output_ar: bool,
+        out_by_rows: bool,
         stream: OnecatStream,
     ) -> Result<()> {
         let sh = self.shared;
@@ -575,13 +771,44 @@ impl Mistral5ExecView<'_> {
             self.split.as_ref(),
             num_tokens,
             DevicePtr::from_buf(&self.step_io.d_query_start_loc),
-            |first, rows, starts| ops_ssm::gdp_forward(sess, &step(first, rows, starts), stream),
+            |first, rows, starts| {
+                let mut desc = step(first, rows, starts);
+                let snapshots = out_state_slots.is_some();
+                // One live token or one to three verification groups. Other
+                // shapes and prefill continue to use the original scratch.
+                if let Some(done) = &sc.d_gdp_done
+                    && matches!(
+                        (rows, num_seqs, snapshots),
+                        (1, 1, false) | (2..=4, 1, true) | (8, 2, true) | (12, 3, true)
+                    )
+                {
+                    desc.qkv_conv_scratch = done.as_mut_ptr();
+                    return ops_ssm::gdp_forward_single(sess, &desc, stream);
+                }
+                match sh.gdp_prompt.for_step(rows, num_seqs, snapshots) {
+                    GdpPrompt::Recur => ops_ssm::gdp_forward_recur(sess, &desc, stream),
+                    GdpPrompt::Gdpp => ops_ssm::gdp_forward_prompt(sess, &desc, stream),
+                    GdpPrompt::Standard => ops_ssm::gdp_forward(sess, &desc, stream),
+                }
+            },
             |s| {
                 let (src, dst) = s.physical;
                 sh.gdn_pool.copy_layer_slot(gdp_layer_idx, src, dst, stream)
             },
         )?;
 
+        if out_by_rows && let (Some(whole), Some(c)) = (gdp.o_whole.get(), comm) {
+            return self.project_out_by_rows(
+                sess,
+                c,
+                DevicePtr::from_buf(&sc.d_gdp_out),
+                out_dim,
+                whole,
+                DeviceMutPtr::from_buf(&sc.d_update),
+                num_tokens,
+                stream,
+            );
+        }
         if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(ref m8) = gdp.o_proj_m8
         {
@@ -631,12 +858,13 @@ impl Mistral5ExecView<'_> {
         if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(ref m8) = dense.w1_m8
         {
-            forward_m8_packed_relu2(
+            forward_dense_rows(
+                sess,
                 m8,
                 DevicePtr::from_buf(&sc.d_norm1),
                 DeviceMutPtr::from_buf(&sc.d_ffn_inter),
                 num_tokens,
-                sh.moe_clamp_limit,
+                Some(sh.moe_clamp_limit),
                 stream,
             )?;
         } else {
@@ -660,11 +888,13 @@ impl Mistral5ExecView<'_> {
         if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(ref m8) = dense.w2_m8
         {
-            forward_m8_packed(
+            forward_dense_rows(
+                sess,
                 m8,
                 DevicePtr::from_buf(&sc.d_ffn_inter),
                 DeviceMutPtr::from_buf(&sc.d_update),
                 num_tokens,
+                None,
                 stream,
             )?;
         } else {

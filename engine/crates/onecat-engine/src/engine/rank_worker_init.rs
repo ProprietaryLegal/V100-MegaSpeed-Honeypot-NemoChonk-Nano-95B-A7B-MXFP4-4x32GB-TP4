@@ -12,8 +12,9 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use onecat_models::blocks::GraphBucketPolicy;
 use onecat_models::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
-    build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
+    MTP_DRAFT_GRAPH_BASE, MTP_NOISE_DRAFT_GRAPH_BASE, MTP_NOISE_SYNC_GRAPH_BASE,
+    MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner, build_model_runner, spec_graph_key,
+    start_rank_sidecar_prefetch,
 };
 use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{Comm, GraphCache, OnecatStream, Session, device_query, stream_sync};
@@ -70,6 +71,7 @@ pub(super) struct ActiveRankState {
     /// Minimum SM count assumed when capturing decode/MTP CUDA Graphs on this rank
     /// (`0` = full-GPU graphs, incompatible with restricted Green Context replay).
     pub(super) captured_sm_floor: i32,
+    pub(super) sampled_rounds: super::shared_noise::Tally,
 }
 
 /// Returns `true` iff a complementary Green Context partition with `granted_sms`
@@ -335,6 +337,43 @@ pub(super) fn capture_mtp_bucket_lockstep(
         },
         |r| r.forward_mtp_sync_prepared(sess, comm, b, stream),
     );
+    // Rounds that draw with shared noise differ from greedy ones in the head of the drafts alone.
+    let mut noise_res = Ok(());
+    if runner.has_shared_noise() {
+        runner.set_mtp_capture_shared_noise(true);
+        let draft = capture_mtp_phase(
+            runner,
+            graph_cache,
+            bar,
+            abort,
+            spec_graph_key(MTP_NOISE_DRAFT_GRAPH_BASE, b, k, max_k) | graph_key_bit,
+            stream,
+            |r| {
+                r.prepare_mtp_draft_capture(sess, b, stream)?;
+                r.forward_mtp_draft_prepared(sess, comm, b, stream)?;
+                stream_sync(stream)?;
+                Ok(())
+            },
+            |r| r.forward_mtp_draft_prepared(sess, comm, b, stream),
+        );
+        let sync = capture_mtp_phase(
+            runner,
+            graph_cache,
+            bar,
+            abort,
+            spec_graph_key(MTP_NOISE_SYNC_GRAPH_BASE, b, k, max_k) | graph_key_bit,
+            stream,
+            |r| {
+                r.prepare_mtp_sync_capture(sess, b, stream)?;
+                r.forward_mtp_sync_prepared(sess, comm, b, stream)?;
+                stream_sync(stream)?;
+                Ok(())
+            },
+            |r| r.forward_mtp_sync_prepared(sess, comm, b, stream),
+        );
+        runner.set_mtp_capture_shared_noise(false);
+        noise_res = draft.and(sync);
+    }
     runner.set_mtp_capture_width(max_k);
 
     let aborted = ctx.mtp_graph_abort.load(Ordering::Acquire);
@@ -344,7 +383,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
     }
     ctx.graph_barrier.wait();
 
-    if let Err(e) = draft_res.and(verify_res).and(sync_res) {
+    if let Err(e) = draft_res.and(verify_res).and(sync_res).and(noise_res) {
         if strict_fail {
             bail!(
                 "MTP CUDA Graph capture failed for B={bucket} k={k} on rank {}: {e}",
@@ -719,6 +758,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         failed_overflow_mtp_tiers: HashSet::new(),
         lockstep_gen: 0,
         captured_sm_floor: exec_sm_cap,
+        sampled_rounds: super::shared_noise::Tally::default(),
     };
     Ok((state, report))
 }

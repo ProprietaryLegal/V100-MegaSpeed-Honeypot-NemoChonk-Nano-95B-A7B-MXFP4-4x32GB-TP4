@@ -49,4 +49,19 @@ static __device__ __forceinline__ void hmma_k16_smem_step(
 // Internal cross-TU host launcher for skinny/tiny-N FP16 decode paths.
 // Sets *handled = true if a decode kernel was launched.
 
+// One 16-byte piece of a packed weight. Both forms keep the piece from pushing other data out of the caches:
+// `__ldcs` (ld.global.cs), or the read-only load with evict-first priority, which has no intrinsic. The same bits.
+template <bool kReadOnlyEvictFirst>
+__device__ __forceinline__ uint4 load_packed_weight(const half* p) {
+  if constexpr (kReadOnlyEvictFirst) {
+    uint4 v;
+    asm("ld.global.nc.L1::evict_first.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p));
+    return v;
+  } else {
+    return __ldcs(reinterpret_cast<const uint4*>(p));
+  }
+}
+
 }  // namespace onecat::sm70::fp16_detail

@@ -293,6 +293,24 @@ OnecatStatus onecat_gdp_forward(OnecatSession sess,
                                 const OnecatGdpStepDesc* desc,
                                 OnecatStream stream);
 
+// SM70 TP4 Mistral5 single-sequence prompt. Uses the session WY workspace.
+OnecatStatus onecat_gdp_forward_prompt(OnecatSession sess,
+                                       const OnecatGdpStepDesc* desc,
+                                       OnecatStream stream);
+
+// SM70 TP4, one prompt of 65..4096 rows, no per-token snapshots.
+OnecatStatus onecat_gdp_forward_recur(OnecatSession sess,
+                                      const OnecatGdpStepDesc* desc,
+                                      OnecatStream stream);
+
+// Short GDP, six heads of 128 x 64, rank 3, K=4, fused input stride 4640.
+// Preserves every requested state snapshot in FP32. Requires o_f32_scratch.
+// Here qkv_conv_scratch holds num_seqs * 6 uint32_t completion counters, zeroed
+// once before first use and dedicated to this operation and stream.
+OnecatStatus onecat_gdp_forward_single(OnecatSession sess,
+                                       const OnecatGdpStepDesc* desc,
+                                       OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

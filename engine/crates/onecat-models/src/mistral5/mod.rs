@@ -3,20 +3,31 @@
 // 1Cat-vLLM 2.3.0 — Mistral 5 (NemoChonk) Rank Runner Module & Constructor.
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
 
+mod beside;
 mod buffers;
+mod dense;
+mod draft_head;
 mod dsa;
+mod dsa_prep;
+mod kstop;
 mod layers;
+mod live_rows;
 mod m8_pack;
 mod moe;
 mod mtp;
 mod mtp_stochastic;
 mod mtp_sync;
+mod packed_switches;
 mod prefill_lane;
+mod record;
+mod routed;
+mod row_beside;
 mod runner;
 pub mod types;
 mod vision;
 mod warmup;
 mod weights;
+mod word_lists;
 
 #[cfg(test)]
 mod tests;
@@ -25,15 +36,19 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
 use onecat_ops::{DevicePtr, OnecatStream, Session};
+use onecat_plan::config::GdpPrompt;
 use onecat_plan::{LayerKind, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
+use crate::LinearWeight;
 use crate::blocks::{ModelContext, SpecGpuTimer, SplitSavePlan};
 
 use buffers::MIB;
 use m8_pack::{MIN_FREE_AFTER_STATIC_M8, estimate_static_m8_bytes};
 pub use types::{Mistral5BlockSpec, Mistral5Rank, build_mistral5_blocks};
-use types::{Mistral5Shared, Mistral5Weights, StaticM8Dims};
+use types::{
+    Mistral5FfnWeights, Mistral5MixerWeights, Mistral5Shared, Mistral5Weights, StaticM8Dims,
+};
 use vision::Mistral5VisionState;
 
 const GIB: usize = 1024 * 1024 * 1024;
@@ -156,8 +171,59 @@ fn compute_warmup_vram_reserve(
         weights.blocks.iter().filter(|b| b.spec.is_moe).count() + usize::from(has_mtp);
     let down_rep_res = if num_moe_total > 0 {
         let shared_loc = (model_cfg.shared_expert_intermediate_size / tp_size).max(1);
-        let rows = 2 * model_cfg.moe_latent_dim.max(1) + model_cfg.num_experts.max(1) + shared_loc;
-        (num_moe_total * rows * hidden * 2).next_multiple_of(MIB)
+        // The down projection whole in FP16, and once more packed with the router and the shared expert's first matrix.
+        let latent = model_cfg.moe_latent_dim.max(1);
+        let plain = weights.dense.bits(DevicePtr::null()) as usize;
+        let shared_bits = weights
+            .blocks
+            .iter()
+            .find_map(|b| match &b.ffn {
+                Mistral5FfnWeights::LatentMoE(m) => match m.shared_w1 {
+                    LinearWeight::Fp16 { weight, .. } => Some(weights.dense.bits(weight) as usize),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap_or(16);
+        let packed_rows = latent + model_cfg.num_experts.max(1) + shared_loc;
+        let bits = latent * 16
+            + (latent + model_cfg.num_experts.max(1)) * plain
+            + shared_loc * shared_bits;
+        let headers = if plain == 16 && shared_bits == 16 {
+            0
+        } else {
+            packed_rows * 128
+        };
+        (num_moe_total * (bits * hidden / 8 + headers)).next_multiple_of(MIB)
+    } else {
+        0
+    };
+    let row_ffn_res = if tp_size == 4 && moe::row_ffn_enabled() {
+        let trunk = weights.blocks.iter().filter(|b| b.spec.is_moe).count();
+        let cols = 2 * model_cfg.shared_expert_intermediate_size + model_cfg.moe_latent_dim;
+        (trunk * cols * hidden * 2).next_multiple_of(MIB)
+    } else {
+        0
+    };
+    let row_mix_res = if tp_size == 4 && moe::row_mix_enabled() {
+        let cols: usize = weights
+            .blocks
+            .iter()
+            .map(|b| {
+                let mixer = match &b.mixer {
+                    Mistral5MixerWeights::Gdp(_) => {
+                        model_cfg.linear_num_value_heads * model_cfg.linear_value_head_dim
+                    }
+                    Mistral5MixerWeights::Dsa(dsa) => match dsa.o_proj {
+                        crate::LinearWeight::Fp16 { k, .. } => k.max(0) as usize * tp_size,
+                        _ => 0,
+                    },
+                };
+                let dense = matches!(b.ffn, Mistral5FfnWeights::Dense(_));
+                mixer + usize::from(dense) * 2 * model_cfg.intermediate_size
+            })
+            .sum();
+        (cols * hidden * 2).next_multiple_of(MIB)
     } else {
         0
     };
@@ -187,7 +253,7 @@ fn compute_warmup_vram_reserve(
     } else {
         0
     };
-    down_rep_res + static_m8_res + qpn_lm_res
+    down_rep_res + row_ffn_res + row_mix_res + static_m8_res + qpn_lm_res
 }
 
 impl Mistral5Rank {
@@ -203,6 +269,12 @@ impl Mistral5Rank {
     ) -> Result<Self> {
         let tp = plan.tp_size.max(1);
         let blocks = validate_mistral5_config(model_cfg, tp, rank)?;
+        static WIDE: std::sync::LazyLock<Result<i32>> =
+            std::sync::LazyLock::new(|| packed_switches::switch_from_env("ONECAT_M5_WIDE"));
+        let wide_direct = *WIDE.as_ref().map_err(|e| anyhow::anyhow!("{e}"))? == 1;
+        if wide_direct && rank == 0 {
+            tracing::info!("ONECAT_M5_WIDE=1: write TP4 prompt residuals directly to peer outputs");
+        }
         let num_gdp_layers = blocks.iter().filter(|b| b.is_gdp).count();
         let num_dsa_layers = blocks.iter().filter(|b| !b.is_gdp).count();
 
@@ -211,7 +283,8 @@ impl Mistral5Rank {
         let has_vision = vision.has_vision();
         let weights =
             weights::load_mistral5_weights(sess, arena, model_cfg, plan, &blocks, rank, stream)?;
-        let alloc = buffers::alloc_mistral5_runtime(
+        let draft_head = draft_head::DraftHead::load(sess, &weights, plan, rank, stream)?;
+        let mut alloc = buffers::alloc_mistral5_runtime(
             sess,
             model_cfg,
             plan,
@@ -223,6 +296,36 @@ impl Mistral5Rank {
             stream,
         )?;
 
+        use beside::Schedule;
+        match Schedule::resolve(
+            plan.moe_beside,
+            record::Recorder::enabled(),
+            plan.enable_cudagraph,
+        ) {
+            Schedule::Overlap => alloc.scratch.beside = Some(beside::Beside::new(sess)?),
+            Schedule::Recording if rank == 0 => tracing::warn!(
+                "ONECAT_M5_RECORD requires serial layers, disabling ONECAT_M5_MOE_BESIDE"
+            ),
+            Schedule::NoGraph if rank == 0 => {
+                tracing::warn!("CUDA graphs disabled, running ONECAT_M5_MOE_BESIDE layers serially")
+            }
+            Schedule::Off | Schedule::Recording | Schedule::NoGraph => {}
+        }
+        static ROW_BESIDE: std::sync::LazyLock<Result<i32>> =
+            std::sync::LazyLock::new(|| packed_switches::switch_from_env("ONECAT_M5_ROW_BESIDE"));
+        if *ROW_BESIDE.as_ref().map_err(|e| anyhow::anyhow!("{e}"))? == 1 {
+            ensure!(
+                tp == 4 && moe::row_mix_enabled(),
+                "ONECAT_M5_ROW_BESIDE=1 needs TP4, ONECAT_M5_ROW_FFN=1 and ONECAT_M5_ROW_MIX=1"
+            );
+            let room = alloc.scratch.d_workspace.len();
+            alloc.scratch.row_beside = Some(row_beside::RowBeside::new(sess, room)?);
+            if rank == 0 {
+                tracing::info!(
+                    "ONECAT_M5_ROW_BESIDE=1: routed experts of a prompt chunk run beside the mixer of their block"
+                );
+            }
+        }
         let local_q_heads = (model_cfg.num_attention_heads / tp).max(1) as i32;
         let head_dim = model_cfg.head_dim.max(1) as i32;
         let local_k_heads = (model_cfg.linear_num_key_heads / tp).max(1) as i32;
@@ -231,6 +334,34 @@ impl Mistral5Rank {
         let gdp_v_dim = model_cfg.linear_value_head_dim.max(1) as i32;
         let gdp_rank = model_cfg.gdp_householder_rank.max(1) as i32;
         let gdp_conv_kernel = model_cfg.linear_conv_kernel_dim.max(1) as i32;
+        let gdp_prompt = plan.gdp_prompt()?;
+        if plan.kernels.gdp_single || gdp_prompt != GdpPrompt::Standard {
+            ensure!(
+                (
+                    local_k_heads,
+                    local_v_heads,
+                    gdp_k_dim,
+                    gdp_v_dim,
+                    gdp_rank,
+                    gdp_conv_kernel
+                ) == (6, 6, 128, 64, 3, 4),
+                "Optimized GDP requires six local GDP heads, 128x64, rank 3 and K=4"
+            );
+            if rank == 0 && plan.kernels.gdp_single {
+                tracing::info!("ONECAT_M5_STATE_ONE=1 enabled single-launch GDP");
+            }
+            if rank == 0 {
+                match gdp_prompt {
+                    GdpPrompt::Standard => {}
+                    GdpPrompt::Gdpp => tracing::info!(
+                        "ONECAT_M5_GDPP=1 enabled pipelined GDP for single prompts of 300, 1024 and 4096 rows"
+                    ),
+                    GdpPrompt::Recur => tracing::info!(
+                        "ONECAT_M5_RECUR=1 enabled pipelined GDP for single prompts of 65 through 4096 rows"
+                    ),
+                }
+            }
+        }
         let gdp_conv_dim_local =
             local_k_heads * gdp_k_dim * (1 + gdp_rank) + local_v_heads * gdp_rank * gdp_v_dim;
         let moe_latent_dim = model_cfg.moe_latent_dim.max(1) as i32;
@@ -250,6 +381,14 @@ impl Mistral5Rank {
         };
         let dcp_size = alloc.dsa_kv.dcp_size;
         let dcp_rank = alloc.dsa_kv.dcp_rank;
+        let share_prompt_picks = plan.share_prompt_picks()?;
+        let peer_prompt = plan.peer_prompt()?;
+        if peer_prompt && rank == 0 {
+            tracing::info!("ONECAT_M5_PATTN=1 enabled direct NVLink prompt attention");
+        }
+        if share_prompt_picks && rank == 0 {
+            tracing::info!("ONECAT_M5_PATT_SHARE=1 enabled paired sparse prompt attention");
+        }
 
         let ctx = ModelContext::from_plan(
             rank,
@@ -261,6 +400,10 @@ impl Mistral5Rank {
         );
 
         let shared = Arc::new(Mistral5Shared {
+            wide_direct,
+            slim_attention: plan.kernels.slim_attention,
+            share_prompt_picks,
+            peer_prompt,
             ctx,
             weights,
             gdn_pool: alloc.gdn_pool,
@@ -278,6 +421,8 @@ impl Mistral5Rank {
             gdp_k_dim,
             gdp_v_dim,
             gdp_rank,
+            gdp_single: plan.kernels.gdp_single,
+            gdp_prompt,
             gdp_conv_kernel,
             gdp_conv_dim_local,
             num_experts: model_cfg.num_experts.max(1) as i32,
@@ -285,6 +430,9 @@ impl Mistral5Rank {
             moe_latent_dim,
             moe_latent_local,
             moe_inter_local,
+            mxfp4_shared_scale: plan.kernels.mxfp4_shared_scale,
+            mxfp4_xpp: plan.kernels.mxfp4_xpp,
+            mxfp4_experts: plan.kernels.mxfp4_experts,
             shared_inter_local,
             dense_inter_local,
             moe_routed_scale,
@@ -302,6 +450,7 @@ impl Mistral5Rank {
 
         Ok(Self {
             shared,
+            draft_head,
             lm_head: alloc.lm_head,
             step_io: alloc.step_io,
             scratch: alloc.scratch,

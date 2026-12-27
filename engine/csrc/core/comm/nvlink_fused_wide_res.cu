@@ -386,6 +386,280 @@ __launch_bounds__(384, 1) void p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel(
   p2p_commit_generation(tbl, gen);
 }
 
+// As above for four ranks, leaving out what the next layer does not read (kRows* flags, comm.h): an update that is
+// already complete for this rank's rows is not reduced, and an output of which each rank needs only its own rows is not
+// gathered. Every turn has at least one barrier, so the two stage slots stay safe: a write of turn g comes after the
+// barrier of turn g - 1, which a peer reaches only when it has done with turn g - 2. The turns have equal sizes.
+// Uses 384 threads (2 CTAs/SM on V100) -> 1 uint4/thread at H=3072 (exact
+// Mistral 5 hidden_size) and 2 uint4/thread up to H=6144. Zero lmem spill.
+template <bool HAS_READ2, int FLAGS>
+__global__
+__launch_bounds__(384, 1) void p2p_prefill_wide_res_rows_kernel(
+    const P2PDevTable* __restrict__ tbl, PrefillWideResArgs args, int self) {
+  constexpr int WORLD_SIZE = 4;
+  constexpr bool HAS_READ1 = true;
+  constexpr bool kReduce = (FLAGS & ONECAT_ROWS_UPDATE_OWN) == 0;
+  constexpr bool kGather1 = (FLAGS & ONECAT_ROWS_OUT1_OWN) == 0;
+  constexpr bool kGather2 = HAS_READ2 && (FLAGS & ONECAT_ROWS_OUT2_OWN) == 0;
+  static_assert(kReduce || kGather1 || kGather2, "nothing to exchange");
+
+  __shared__ float s_w[3];
+  __shared__ float s_r[3];
+  __shared__ float s_f1[3];
+  __shared__ float s_f2[3];
+  __shared__ float s_warp[64];
+  __shared__ uint4 s_m1[HAS_READ1 ? 768 : 1];
+  __shared__ uint4 s_m2[HAS_READ2 ? 768 : 1];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int vec_h = args.hidden_size >> 3;
+  const int total_tpr = args.num_tokens / WORLD_SIZE;
+  constexpr int kOuts = (kGather1 ? 1 : 0) + (kGather2 ? 1 : 0);
+  constexpr size_t kOutMult = kOuts > 1 ? 2u : 1u;
+  const int slot_rows = static_cast<int>(
+      (kStageSlotBytes / sizeof(uint4)) /
+      (kOutMult * static_cast<size_t>(WORLD_SIZE - 1) *
+       static_cast<size_t>(vec_h)));
+  const int turns = (total_tpr + slot_rows - 1) / slot_rows;
+  const int max_tpr_chunk = (total_tpr + turns - 1) / turns;
+  const size_t stream_stride_u4 = 3u * static_cast<size_t>(vec_h);
+
+  const uint4* upd_v = reinterpret_cast<const uint4*>(args.update_partial);
+  const uint4* s_in_v = reinterpret_cast<const uint4*>(args.streams_in);
+  uint4* s_out_v = reinterpret_cast<uint4*>(args.streams_out);
+  const uint4* w1_v =
+      HAS_READ1 ? reinterpret_cast<const uint4*>(args.norm_weight1) : nullptr;
+  const uint4* w2_v =
+      HAS_READ2 ? reinterpret_cast<const uint4*>(args.norm_weight2) : nullptr;
+  uint4* o1_v = HAS_READ1 ? reinterpret_cast<uint4*>(args.out1) : nullptr;
+  uint4* o2_v = HAS_READ2 ? reinterpret_cast<uint4*>(args.out2) : nullptr;
+
+  if (tid < 3) {
+    s_w[tid] = 2.0f * (1.0f / (1.0f + expf(-__ldg(args.write_logit + tid))));
+    const float neg_ret =
+        1.0f / (1.0f + expf(__ldg(args.retention_logit + tid)));
+    s_r[tid] = fmaf(neg_ret, -args.max_forget, 1.0f);
+    if constexpr (HAS_READ1) {
+      s_f1[tid] = __half2float(__float2half_rn(
+          1.0f / (1.0f + expf(-__ldg(args.read_logit1 + tid)))));
+    }
+    if constexpr (HAS_READ2) {
+      s_f2[tid] = __half2float(__float2half_rn(
+          1.0f / (1.0f + expf(-__ldg(args.read_logit2 + tid)))));
+    }
+  }
+  __syncthreads();
+
+  uint32_t gen = ld_global_cv_u32(tbl->local_gen);
+  const int p1 = (WORLD_SIZE == 2) ? (self ^ 1) : ((self + 1) & 3);
+  const int p2 = (WORLD_SIZE == 4) ? ((self + 2) & 3) : 0;
+  const int p3 = (WORLD_SIZE == 4) ? ((self + 3) & 3) : 0;
+  const int s1 = (p1 < self) ? p1 : (p1 - 1);
+  const int s2 = (WORLD_SIZE == 4) ? ((p2 < self) ? p2 : (p2 - 1)) : 0;
+  const int s3 = (WORLD_SIZE == 4) ? ((p3 < self) ? p3 : (p3 - 1)) : 0;
+  (void)s2;
+  (void)s3;
+
+  const size_t shard_u4 =
+      static_cast<size_t>(max_tpr_chunk) * static_cast<size_t>(vec_h);
+  const size_t out_half_u4 =
+      kGather1 ? static_cast<size_t>(WORLD_SIZE - 1) * shard_u4 : 0u;
+
+  for (int base_lrow = 0; base_lrow < total_tpr; base_lrow += max_tpr_chunk) {
+    ++gen;
+    const uint32_t slot = gen & 1u;
+    const int cur_tpr = ((total_tpr - base_lrow) < max_tpr_chunk)
+                            ? (total_tpr - base_lrow)
+                            : max_tpr_chunk;
+
+    if constexpr (kReduce) {
+      // Phase 1: PUSH each peer's owned partial rows directly into peer stage_in.
+      for (int lrow = static_cast<int>(blockIdx.x); lrow < cur_tpr;
+           lrow += static_cast<int>(gridDim.x)) {
+  #pragma unroll
+        for (int s = 1; s < WORLD_SIZE; ++s) {
+          const int peer = (self + s) & (WORLD_SIZE - 1);
+          const int p_slot = (self < peer) ? self : (self - 1);
+          const size_t src_row =
+              static_cast<size_t>(peer * total_tpr + base_lrow + lrow) *
+              static_cast<size_t>(vec_h);
+          const size_t dst_row =
+              static_cast<size_t>(p_slot) * shard_u4 +
+              static_cast<size_t>(lrow) * static_cast<size_t>(vec_h);
+          uint4* peer_in = reinterpret_cast<uint4*>(tbl->stage_in[slot][peer]);
+          for (int c = tid; c < vec_h; c += 384) {
+            st_cs_v4_u32(peer_in + dst_row + c, upd_v[src_row + c]);
+          }
+        }
+      }
+
+      p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, WORLD_SIZE,
+                                    gen);
+    }
+
+    // Phase 2: Reduce own shard + 3-stream Wide-Res update (ONLY own 1/W rows!)
+    //          + RMSNorm + PUSH AG out1[/out2] into peer stage_out.
+    const uint4* local_in =
+        reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
+    for (int lrow = static_cast<int>(blockIdx.x); lrow < cur_tpr;
+         lrow += static_cast<int>(gridDim.x)) {
+      const size_t row_idx =
+          static_cast<size_t>(self * total_tpr + base_lrow + lrow);
+      const size_t row_u4 = row_idx * static_cast<size_t>(vec_h);
+      const size_t st_row_u4 = row_idx * stream_stride_u4;
+      const size_t lrow_u4 =
+          static_cast<size_t>(lrow) * static_cast<size_t>(vec_h);
+
+      float sum_sq1 = 0.0f;
+      float sum_sq2 = 0.0f;
+
+      for (int c = tid; c < vec_h; c += 384) {
+        const uint4 v0 = upd_v[row_u4 + c];
+        uint4 upd_h = v0;
+        if constexpr (kReduce) {
+          float a0, a1, a2, a3, a4, a5, a6, a7;
+          const uint4 v1 = ld_global_cv_v4_u32(
+              local_in + static_cast<size_t>(s1) * shard_u4 + lrow_u4 + c);
+          const uint4 v2 = ld_global_cv_v4_u32(
+              local_in + static_cast<size_t>(s2) * shard_u4 + lrow_u4 + c);
+          const uint4 v3 = ld_global_cv_v4_u32(
+              local_in + static_cast<size_t>(s3) * shard_u4 + lrow_u4 + c);
+          reduce4_sym_fp16_u4(v0, v1, v2, v3, a0, a1, a2, a3, a4, a5, a6, a7);
+          upd_h = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+
+        uint4 st0 = s_in_v[st_row_u4 + c];
+        uint4 st1 = s_in_v[st_row_u4 + static_cast<size_t>(vec_h) + c];
+        uint4 st2 = s_in_v[st_row_u4 + static_cast<size_t>(2 * vec_h) + c];
+        uint4 m1_q = make_uint4(0u, 0u, 0u, 0u);
+        uint4 m2_q = make_uint4(0u, 0u, 0u, 0u);
+        wr_s3_pair<HAS_READ1, HAS_READ2>(st0.x, st1.x, st2.x, upd_h.x, s_w, s_r,
+                                         s_f1, s_f2, m1_q.x, m2_q.x);
+        wr_s3_pair<HAS_READ1, HAS_READ2>(st0.y, st1.y, st2.y, upd_h.y, s_w, s_r,
+                                         s_f1, s_f2, m1_q.y, m2_q.y);
+        wr_s3_pair<HAS_READ1, HAS_READ2>(st0.z, st1.z, st2.z, upd_h.z, s_w, s_r,
+                                         s_f1, s_f2, m1_q.z, m2_q.z);
+        wr_s3_pair<HAS_READ1, HAS_READ2>(st0.w, st1.w, st2.w, upd_h.w, s_w, s_r,
+                                         s_f1, s_f2, m1_q.w, m2_q.w);
+        s_out_v[st_row_u4 + c] = st0;
+        s_out_v[st_row_u4 + static_cast<size_t>(vec_h) + c] = st1;
+        s_out_v[st_row_u4 + static_cast<size_t>(2 * vec_h) + c] = st2;
+
+        if constexpr (HAS_READ1) {
+          sum_sq1 += wr_sum_sq_u4(m1_q);
+          s_m1[c] = m1_q;
+        }
+        if constexpr (HAS_READ2) {
+          sum_sq2 += wr_sum_sq_u4(m2_q);
+          s_m2[c] = m2_q;
+        }
+      }
+
+      if constexpr (HAS_READ1) {
+        float tot1 = 0.0f;
+        float tot2 = 0.0f;
+        if constexpr (HAS_READ2) {
+          wr_block_reduce_pair(sum_sq1, sum_sq2, s_warp, tot1, tot2);
+        } else {
+          tot1 = block_reduce_sum(sum_sq1);
+        }
+        const float inv1 =
+            rsqrtf(tot1 / static_cast<float>(args.hidden_size) + args.eps1);
+        const float inv2 =
+            HAS_READ2
+                ? rsqrtf(tot2 / static_cast<float>(args.hidden_size) +
+                         args.eps2)
+                : 0.0f;
+
+        for (int c = tid; c < vec_h; c += 384) {
+          const uint4 n1 = wr_scale_rms_u4(s_m1[c], __ldg(w1_v + c), inv1);
+          o1_v[row_u4 + c] = n1;
+#pragma unroll
+          for (int s = 1; kGather1 && s < WORLD_SIZE; ++s) {
+            const int peer = (self + s) & (WORLD_SIZE - 1);
+            const int p_slot = (self < peer) ? self : (self - 1);
+            uint4* peer_out =
+                reinterpret_cast<uint4*>(tbl->stage_out[slot][peer]);
+            st_cs_v4_u32(
+                peer_out + static_cast<size_t>(p_slot) * shard_u4 + lrow_u4 + c,
+                n1);
+          }
+          if constexpr (HAS_READ2) {
+            const uint4 n2 = wr_scale_rms_u4(s_m2[c], __ldg(w2_v + c), inv2);
+            o2_v[row_u4 + c] = n2;
+#pragma unroll
+            for (int s = 1; kGather2 && s < WORLD_SIZE; ++s) {
+              const int peer = (self + s) & (WORLD_SIZE - 1);
+              const int p_slot = (self < peer) ? self : (self - 1);
+              uint4* peer_out =
+                  reinterpret_cast<uint4*>(tbl->stage_out[slot][peer]);
+              st_cs_v4_u32(peer_out + out_half_u4 +
+                               static_cast<size_t>(p_slot) * shard_u4 +
+                               lrow_u4 + c,
+                           n2);
+            }
+          }
+        }
+      }
+    }
+
+    if constexpr (kGather1 || kGather2) {
+      p2p_block_barrier<WORLD_SIZE>(tbl, tbl->gather_flags[slot], self,
+                                    WORLD_SIZE, gen);
+
+      // Phase 3: Copy peers' normalized shards from local stage_out into out1[/out2].
+      const uint4* local_out =
+          reinterpret_cast<const uint4*>(tbl->stage_out[slot][self]);
+      for (int lrow = static_cast<int>(blockIdx.x); lrow < cur_tpr;
+           lrow += static_cast<int>(gridDim.x)) {
+        const size_t lrow_u4 =
+            static_cast<size_t>(lrow) * static_cast<size_t>(vec_h);
+#pragma unroll
+        for (int s = 1; s < WORLD_SIZE; ++s) {
+          const int peer = (self + s) & (WORLD_SIZE - 1);
+          const int p_slot = (peer < self) ? peer : (peer - 1);
+          const size_t dst_row =
+              static_cast<size_t>(peer * total_tpr + base_lrow + lrow) *
+              static_cast<size_t>(vec_h);
+          const size_t src_row =
+              static_cast<size_t>(p_slot) * shard_u4 + lrow_u4;
+          for (int c = tid; c < vec_h; c += 384) {
+            if constexpr (kGather1) {
+              o1_v[dst_row + c] = ld_global_cv_v4_u32(local_out + src_row + c);
+            }
+            if constexpr (kGather2) {
+              o2_v[dst_row + c] =
+                  ld_global_cv_v4_u32(local_out + out_half_u4 + src_row + c);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  p2p_commit_generation(tbl, gen);
+}
+
+template <bool R2, int FLAGS>
+OnecatStatus launch_prefill_wide_res_rows(OnecatComm comm,
+                                          const PrefillWideResArgs& args,
+                                          OnecatStream stream) {
+  int32_t stream_sms = 0;
+  const OnecatStatus sms_status =
+      query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+  if (sms_status != ONECAT_OK) return sms_status;
+  // As today's kernel: at most one block an SM, so that every block is resident.
+  const int32_t max_blocks = std::min<int32_t>(
+      std::min<int32_t>(kMaxBarrierBlocks, 64), stream_sms);
+  const int32_t blocks = std::max<int32_t>(
+      1, std::min<int32_t>(args.num_tokens / 4, max_blocks));
+  p2p_prefill_wide_res_rows_kernel<R2, FLAGS>
+      <<<blocks, 384, 0, onecat::detail::unwrap_stream(stream)>>>(
+          comm->p2p_group->dev_tables[comm->rank], args, comm->rank);
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
 template <int WS, bool R1, bool R2>
 OnecatStatus launch_prefill_wide_res(OnecatComm comm,
                                      const PrefillWideResArgs& args,
@@ -417,10 +691,8 @@ OnecatStatus launch_prefill_wide_res(OnecatComm comm,
 
 }  // namespace onecat::comm
 
-extern "C" {
-
-OnecatStatus onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(
-    OnecatComm comm, const OnecatCommWideResDesc* desc, OnecatStream stream) {
+static OnecatStatus prefill_wide_res(OnecatComm comm, const OnecatCommWideResDesc* desc,
+                                     int32_t flags, OnecatStream stream) {
   if (!comm || !desc || desc->num_tokens < 0 || desc->hidden_size <= 0 ||
       desc->num_streams != 3) {
     onecat::detail::set_last_error(
@@ -486,6 +758,27 @@ OnecatStatus onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(
   args.eps1 = desc->eps1;
   args.eps2 = desc->eps2;
 
+  if (flags != 0) {
+    using namespace onecat::comm;
+    if (W != 4 || !has_r1) return ONECAT_ERR_UNSUPPORTED;
+    const int which = flags | (has_r2 ? 8 : 0);
+    switch (which) {
+      case ONECAT_ROWS_UPDATE_OWN:
+        return launch_prefill_wide_res_rows<false, ONECAT_ROWS_UPDATE_OWN>(comm, args, stream);
+      case ONECAT_ROWS_OUT1_OWN:
+        return launch_prefill_wide_res_rows<false, ONECAT_ROWS_OUT1_OWN>(comm, args, stream);
+      case 8 | ONECAT_ROWS_UPDATE_OWN:
+        return launch_prefill_wide_res_rows<true, ONECAT_ROWS_UPDATE_OWN>(comm, args, stream);
+      case 8 | ONECAT_ROWS_OUT2_OWN:
+        return launch_prefill_wide_res_rows<true, ONECAT_ROWS_OUT2_OWN>(comm, args, stream);
+      case 8 | ONECAT_ROWS_UPDATE_OWN | ONECAT_ROWS_OUT2_OWN:
+        return launch_prefill_wide_res_rows<true, ONECAT_ROWS_UPDATE_OWN | ONECAT_ROWS_OUT2_OWN>(comm, args, stream);
+      default:
+        onecat::detail::set_last_error("onecat_comm_prefill_wide_res_rows_fp16: no kernel for flags %d, second read %d",
+                                       flags, has_r2 ? 1 : 0);
+        return ONECAT_ERR_INVALID_ARG;
+    }
+  }
   if (W == 4) {
     if (has_r1 && has_r2) {
       return onecat::comm::launch_prefill_wide_res<4, true, true>(comm, args,
@@ -510,4 +803,24 @@ OnecatStatus onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(
                                                                 stream);
 }
 
+extern "C" {
+
+OnecatStatus onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(
+    OnecatComm comm, const OnecatCommWideResDesc* desc, OnecatStream stream) {
+  return prefill_wide_res(comm, desc, 0, stream);
+}
+
+OnecatStatus onecat_comm_prefill_wide_res_rows_fp16(
+    OnecatComm comm, const OnecatCommWideResDesc* desc, int32_t flags,
+    OnecatStream stream) {
+  if ((flags & ~(ONECAT_ROWS_UPDATE_OWN | ONECAT_ROWS_OUT1_OWN | ONECAT_ROWS_OUT2_OWN)) != 0) {
+    onecat::detail::set_last_error("onecat_comm_prefill_wide_res_rows_fp16: unknown flags");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return prefill_wide_res(comm, desc, flags, stream);
+}
+
 }  // extern "C"
+
+#include "comm/nvlink_wide_direct.cuh"
+#include "comm/nvlink_rows_direct.cuh"

@@ -593,7 +593,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     metrics.publish(&shared, &scheduler, mtp_steps);
                 }
             }
-            ScheduledWork::MtpRound(scheduled_mtp) => {
+            ScheduledWork::MtpRound(mut scheduled_mtp) => {
                 let Some(reply) =
                     recv_rank0_mtp_round_paced(&worker_done_rxs[0], &mtp_pacer, cur.started_at)
                 else {
@@ -605,6 +605,11 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 shared.gpu_step_tokens.store(0, Ordering::Release);
                 if world_size > 1 {
                     pending_acks.push_back(PendingAck::MtpRoundTail);
+                }
+                let n = reply.drafts.len();
+                if !scheduler.finish_drafting(&mut scheduled_mtp, n, reply.verify.len()) {
+                    fatal_exit = true;
+                    break;
                 }
                 let active_seqs = scheduled_mtp.seq_ids.len();
                 let active_k = scheduled_mtp.round.mtp_steps.max(0) as usize;

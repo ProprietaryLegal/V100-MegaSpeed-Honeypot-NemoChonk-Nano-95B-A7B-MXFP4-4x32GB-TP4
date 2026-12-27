@@ -6,6 +6,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0B.
 
 #include "kernels/common/core_common.cuh"
+#include "onecat/ops_attention_decode.h"
 
 #include <cmath>
 #include <cstdint>
@@ -159,7 +160,7 @@ __device__ __forceinline__ uint4 ln_norm_u4(uint4 xv, uint4 wv, uint4 bv,
                     ln_norm_pair_u32(xv.w, wv.w, bv.w, has_bias, mean, rstd));
 }
 
-__global__ __launch_bounds__(256, 4) void layernorm_fp16_vec8_reg_kernel(
+__device__ __forceinline__ void layernorm_vec8_row(
     const __half* input, const __half* __restrict__ weight,
     const __half* __restrict__ bias, __half* output, int32_t num_tokens,
     int32_t hidden_size, float eps) {
@@ -206,6 +207,14 @@ __global__ __launch_bounds__(256, 4) void layernorm_fp16_vec8_reg_kernel(
     o_v[i1] = ln_norm_u4(v1, __ldg(w_v + i1), has_bias ? __ldg(b_v + i1) : z4,
                          has_bias, mean, rstd);
   }
+}
+
+__global__ __launch_bounds__(256, 4) void layernorm_fp16_vec8_reg_kernel(
+    const __half* input, const __half* __restrict__ weight,
+    const __half* __restrict__ bias, __half* output, int32_t num_tokens,
+    int32_t hidden_size, float eps) {
+  layernorm_vec8_row(
+      input, weight, bias, output, num_tokens, hidden_size, eps);
 }
 
 // Explicit 8-slot scalar register cache (NO local arrays -> lmem == 0B).
@@ -413,7 +422,7 @@ __global__ __launch_bounds__(64, 16) void dsa_indexer_prep_int8_kernel(
 // ============================================================================
 
 template <OnecatKvCodec kCodec>
-__global__ __launch_bounds__(64, 16) void dcp_mqa_kv_write_d256_kernel(
+__device__ __forceinline__ void write_kv_row(
     const __half* __restrict__ k_src_fp16,
     const __half* __restrict__ v_src_fp16, void* __restrict__ k_cache,
     void* __restrict__ v_cache, float* __restrict__ k_scales,
@@ -423,9 +432,8 @@ __global__ __launch_bounds__(64, 16) void dcp_mqa_kv_write_d256_kernel(
     int32_t k_row_stride, int32_t v_row_stride, int32_t num_kv_heads,
     int32_t max_blocks_per_seq, int32_t block_size, int32_t dcp_mask,
     int32_t dcp_shift, int32_t dcp_rank, int32_t virtual_dummy_block,
-    int32_t phys_dummy_block, float fp8_amax_floor) {
+    int32_t phys_dummy_block, float fp8_amax_floor, int32_t kvh) {
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
-  const int32_t kvh = static_cast<int32_t>(blockIdx.y);
   if (tok >= num_tokens || kvh >= num_kv_heads) return;
 
   const int64_t slot_row = dsa_resolve_dcp_slot_row(
@@ -492,6 +500,26 @@ __global__ __launch_bounds__(64, 16) void dcp_mqa_kv_write_d256_kernel(
         make_uint2(lo, hi);
     if (lane == 0) dst_scales[slot_h] = scale;
   }
+}
+
+template <OnecatKvCodec kCodec>
+__global__ __launch_bounds__(64, 16) void dcp_mqa_kv_write_d256_kernel(
+    const __half* __restrict__ k_src_fp16,
+    const __half* __restrict__ v_src_fp16, void* __restrict__ k_cache,
+    void* __restrict__ v_cache, float* __restrict__ k_scales,
+    float* __restrict__ v_scales, const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ token_to_seq,
+    const int32_t* __restrict__ positions, int32_t num_tokens,
+    int32_t k_row_stride, int32_t v_row_stride, int32_t num_kv_heads,
+    int32_t max_blocks_per_seq, int32_t block_size, int32_t dcp_mask,
+    int32_t dcp_shift, int32_t dcp_rank, int32_t virtual_dummy_block,
+    int32_t phys_dummy_block, float fp8_amax_floor) {
+  write_kv_row<kCodec>(
+      k_src_fp16, v_src_fp16, k_cache, v_cache, k_scales, v_scales,
+      block_table, token_to_seq, positions, num_tokens, k_row_stride,
+      v_row_stride, num_kv_heads, max_blocks_per_seq, block_size, dcp_mask,
+      dcp_shift, dcp_rank, virtual_dummy_block, phys_dummy_block,
+      fp8_amax_floor, static_cast<int32_t>(blockIdx.y));
 }
 
 template <OnecatKvCodec kCodec>
@@ -595,6 +623,85 @@ OnecatStatus dispatch_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
         desc->fp8_amax_floor);
   }
   return check_kernel_launch("onecat_dcp_mqa_kv_write");
+}
+
+
+// One warp processes both halves of the 128-wide index key. The two
+// independent XOR sums, their FP32 addition and the FP16 round before
+// quantization match dsa_indexer_prep_int8_kernel, without a CTA barrier.
+__device__ __forceinline__ void decode_index_row(const OnecatDsaIndexerPrepDesc& p) {
+  const int tok = blockIdx.x;
+  const int lane = threadIdx.x & 31;
+  if (lane < p.idx_heads) {
+    const int i = tok * 4 + lane;
+    p.q_weights_out_fp32[i] =
+        __half2float(static_cast<const __half*>(p.weights_raw_fp16)[i]) * p.weights_scale;
+  }
+  const auto row = dsa_resolve_dcp_slot_row(
+      tok, p.block_table, p.token_to_seq, p.positions, p.max_blocks_per_seq,
+      p.block_size, 3, 2, p.dcp_rank, p.virtual_dummy_block, p.phys_dummy_block);
+  if (row < 0) return;
+  const auto* raw = static_cast<const half2*>(p.k_raw_fp16) + tok * 64;
+  const auto* weight = static_cast<const half2*>(p.k_norm_weight_fp16);
+  const auto* bias = static_cast<const half2*>(p.k_norm_bias_fp16);
+  float2 x[2];
+  float sum[2], var[2];
+#pragma unroll
+  for (int g = 0; g < 2; ++g) {
+    x[g] = __half22float2(raw[g * 32 + lane]);
+    sum[g] = warp_reduce_sum(x[g].x + x[g].y);
+  }
+  const float mean = (sum[0] + sum[1]) / 128.f;
+#pragma unroll
+  for (int g = 0; g < 2; ++g) {
+    x[g].x -= mean;
+    x[g].y -= mean;
+    var[g] = warp_reduce_sum(fmaf(x[g].x, x[g].x, x[g].y * x[g].y));
+  }
+  const float inv = rsqrtf((var[0] + var[1]) / 128.f + p.norm_eps);
+#pragma unroll
+  for (int g = 0; g < 2; ++g) {
+    const int d = g * 32 + lane;
+    const auto w = __half22float2(weight[d]);
+    const auto b = bias ? __half22float2(bias[d]) : make_float2(0.f, 0.f);
+    const auto v = __half22float2(__floats2half2_rn(
+        fmaf(x[g].x * inv, w.x, b.x), fmaf(x[g].y * inv, w.y, b.y)));
+    const float peak = warp_reduce_max(fmaxf(fabsf(v.x), fabsf(v.y)));
+    const float scale = fmaxf(peak / 127.f, 1.e-12f);
+    const float q = 1.f / scale;
+    static_cast<uint16_t*>(p.k_cache_i8)[row * 64 + d] =
+        dsa_quant_sym_i8(v.x, q) | (dsa_quant_sym_i8(v.y, q) << 8);
+    if (!lane) p.k_scales_fp32[row * 2 + g] = scale;
+  }
+}
+
+// Two warps write KV and one writes index keys. An independent block
+// normalizes the query input when the layer needs sparse scores.
+template <OnecatKvCodec Codec>
+__global__ __launch_bounds__(256, 4) void dsa_decode_prep_kernel(
+    OnecatDcpMqaKvWriteDesc v, OnecatDsaIndexerPrepDesc p,
+    OnecatLayerNormDesc l) {
+  if (blockIdx.y == 0) {
+    if (threadIdx.x < 64)
+      write_kv_row<Codec>(
+          static_cast<const __half*>(v.k_src_fp16),
+          static_cast<const __half*>(v.v_src_fp16), v.k_cache, v.v_cache,
+          v.k_scales, v.v_scales, v.block_table, v.token_to_seq, v.positions,
+          v.num_tokens, 512, 512, 1, v.max_blocks_per_seq, v.block_size,
+          3, 2, v.dcp_rank, v.virtual_dummy_block,
+          v.phys_dummy_block, v.fp8_amax_floor, 0);
+    else if (threadIdx.x < 96)
+      decode_index_row(p);
+  } else {
+    layernorm_vec8_row(static_cast<const __half*>(l.input),
+                       static_cast<const __half*>(l.weight),
+                       static_cast<const __half*>(l.bias),
+                       static_cast<__half*>(l.output), l.num_tokens, 3072, l.eps);
+  }
+}
+
+bool aligned16(const void* p) {
+  return p != nullptr && (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
 }
 
 }  // namespace
@@ -772,6 +879,59 @@ OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
           "(supported: FP16, FP8_E4M3, INT8_PER_TOKEN_HEAD)");
       return ONECAT_ERR_UNSUPPORTED;
   }
+}
+
+
+OnecatStatus onecat_dsa_decode_prep(const OnecatDcpMqaKvWriteDesc* v,
+                                    const OnecatDsaIndexerPrepDesc* p,
+                                    const OnecatLayerNormDesc* l,
+                                    OnecatStream stream) {
+  if (!v || !p || v->num_tokens < 0 || v->num_tokens != p->num_tokens ||
+      (l && l->num_tokens != v->num_tokens)) {
+    onecat::detail::set_last_error("onecat_dsa_decode_prep: mismatched descriptors");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (!v->num_tokens) return ONECAT_OK;
+  const bool fp8 = v->kv_codec == ONECAT_KV_FP8_E4M3;
+  if ((!fp8 && v->kv_codec != ONECAT_KV_FP16) || v->num_tokens > 12 ||
+      v->head_dim != 256 || v->num_kv_heads != 1 ||
+      v->k_row_stride != 512 || v->v_row_stride != 512 ||
+      !aligned16(v->k_src_fp16) || !aligned16(v->v_src_fp16) ||
+      !aligned16(v->k_cache) || !aligned16(v->v_cache) ||
+      (fp8 && (!v->k_scales || !v->v_scales)) ||
+      !std::isfinite(v->fp8_amax_floor) || v->fp8_amax_floor < 0 ||
+      !v->block_table || !v->token_to_seq || !v->positions ||
+      v->max_blocks_per_seq <= 0 || v->block_size <= 0 ||
+      v->dcp_size != 4 || v->dcp_rank < 0 || v->dcp_rank >= 4 ||
+      p->block_table != v->block_table || p->positions != v->positions ||
+      p->token_to_seq != v->token_to_seq || p->block_size != v->block_size ||
+      p->max_blocks_per_seq != v->max_blocks_per_seq ||
+      p->dcp_size != v->dcp_size || p->dcp_rank != v->dcp_rank ||
+      p->virtual_dummy_block != v->virtual_dummy_block ||
+      p->phys_dummy_block != v->phys_dummy_block ||
+      !aligned16(p->k_raw_fp16) || !aligned16(p->k_norm_weight_fp16) ||
+      (p->k_norm_bias_fp16 && !aligned16(p->k_norm_bias_fp16)) ||
+      !aligned16(p->k_cache_i8) ||
+      !p->k_scales_fp32 || !std::isfinite(p->norm_eps) || p->norm_eps < 0 ||
+      !std::isfinite(p->weights_scale) || p->idx_heads != (l ? 4 : 0) ||
+      (l && (!p->weights_raw_fp16 || !p->q_weights_out_fp32 ||
+             !aligned16(l->input) || !aligned16(l->weight) ||
+             !aligned16(l->output) || (l->bias && !aligned16(l->bias)) ||
+             l->hidden_size != 3072 || !std::isfinite(l->eps) || l->eps < 0))) {
+    onecat::detail::set_last_error("onecat_dsa_decode_prep: invalid packed decode inputs");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice guard(onecat::detail::unwrap_stream_device(stream));
+  if (guard.err != cudaSuccess)
+    return onecat::detail::check_cuda(guard.err, "onecat_dsa_decode_prep");
+  const dim3 grid(v->num_tokens, l ? 2 : 1);
+  const auto norm = l ? *l : OnecatLayerNormDesc{};
+  auto cu = onecat::detail::unwrap_stream(stream);
+  if (fp8)
+    dsa_decode_prep_kernel<ONECAT_KV_FP8_E4M3><<<grid, 256, 0, cu>>>(*v, *p, norm);
+  else
+    dsa_decode_prep_kernel<ONECAT_KV_FP16><<<grid, 256, 0, cu>>>(*v, *p, norm);
+  return check_kernel_launch("onecat_dsa_decode_prep");
 }
 
 }  // extern "C"

@@ -4,11 +4,12 @@
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatLogitSoftcapDesc, OnecatMtpAdvanceDesc, OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc,
-    OnecatSampleDesc, OnecatSpecConvPrepareDesc, OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc,
-    OnecatSpecGateUpSiluDesc, OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc,
-    OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc, OnecatSpecRmsNormResDesc,
-    OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatStream,
+    OnecatDraftCheckDesc, OnecatLogitSoftcapDesc, OnecatMtpAdvanceDesc, OnecatMtpCommitSyncDesc,
+    OnecatMtpPrepRoundDesc, OnecatSampleDesc, OnecatSharedNoiseDesc, OnecatSpecConvPrepareDesc,
+    OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc, OnecatSpecGateUpSiluDesc,
+    OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc,
+    OnecatSpecMixRmsNormDesc, OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc,
+    OnecatSpecSelectorDesc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -101,6 +102,42 @@ pub struct MtpCompactSyncArgs {
     pub k: i32,
     pub q_dim: i32,
     pub hidden_size: i32,
+}
+
+#[inline]
+pub fn shared_noise_peak(desc: &OnecatSharedNoiseDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_shared_noise_peak(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn shared_noise_count(desc: &OnecatSharedNoiseDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_shared_noise_count(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn shared_noise_draw(desc: &OnecatSharedNoiseDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_shared_noise_draw(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn draft_draw(desc: &OnecatDraftCheckDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_draft_draw(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn draft_weigh(desc: &OnecatDraftCheckDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_draft_weigh(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn draft_judge(desc: &OnecatDraftCheckDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_draft_judge(desc, stream) })?;
+    Ok(())
 }
 
 #[inline]
@@ -650,6 +687,55 @@ pub fn spec_selector_score_and_walk_greedy(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_spec_selector_score_and_walk_greedy(desc, stream) })?;
+    Ok(())
+}
+
+pub struct DraftMass {
+    pub scores: DevicePtr,
+    pub token: DevicePtr,
+    pub vocab_offset: i32,
+    pub workspace: DeviceMutPtr,
+    pub output: DeviceMutPtr,
+    pub slot: DevicePtr,
+    pub slots: i32,
+}
+
+pub fn mtp_draft_mass(args: &DraftMass, stream: OnecatStream) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_mtp_draft_mass(
+            args.scores.as_ptr(),
+            args.token.as_typed_ptr(),
+            args.vocab_offset,
+            args.workspace.as_mut_ptr(),
+            args.output.as_mut_ptr(),
+            args.slot.as_typed_ptr(),
+            args.slots,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+pub fn mtp_live_prefix(
+    pairs: DevicePtr,
+    drafts: DeviceMutPtr,
+    drops: DeviceMutPtr,
+    k: i32,
+    threshold: f32,
+    observe: bool,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_mtp_live_prefix(
+            pairs.as_typed_ptr(),
+            drafts.as_typed_mut_ptr(),
+            drops.as_typed_mut_ptr(),
+            k,
+            threshold,
+            observe,
+            stream,
+        )
+    })?;
     Ok(())
 }
 

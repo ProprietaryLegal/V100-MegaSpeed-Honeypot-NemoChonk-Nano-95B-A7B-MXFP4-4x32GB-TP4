@@ -1,0 +1,13 @@
+((slot & 12) << 1) ==> ((slot & 12) << 0)
+r.format = 16; ==> r.format = 12;
+record += static_cast<size_t>(header[0] >> 8) * kRecordBytes; ==> record += 0;
+header[1] = (header[1] >> 8) | 0xFF000000u; ==> header[1] = header[1];
+(29u - scale) ==> (28u - scale)
+(i + (formats >> 16)) >> 1; ==> i >> 1;
+((c << 9) & 0x0E000E00u) ==> ((c << 8) & 0x0E000E00u)
+if (e12 != none) e = e12; ==> if (e12 != none) e = e12 - 1;
+path.refused |= down < 0 || down > 15; ==> ;
+path.refused |= lost; ==> ;
+header[0] >> (4 * block - 24) ==> header[0] >> (4 * block - 20)
+: gk * slot_bytes(below) + (begin - gk) * slot_bytes(above))); ==> : begin * slot_bytes(above)));
+low_steps = gk - begin; ==> low_steps = gk;

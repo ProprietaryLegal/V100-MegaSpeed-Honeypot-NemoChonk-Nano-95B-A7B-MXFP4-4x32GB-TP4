@@ -176,3 +176,33 @@ pub fn gdp_forward(sess: &Session, desc: &OnecatGdpStepDesc, stream: OnecatStrea
     check(unsafe { ffi::onecat_gdp_forward(sess.raw(), desc, stream) })?;
     Ok(())
 }
+
+#[inline]
+pub fn gdp_forward_single(
+    sess: &Session,
+    desc: &OnecatGdpStepDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gdp_forward_single(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn gdp_forward_prompt(
+    sess: &Session,
+    desc: &OnecatGdpStepDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gdp_forward_prompt(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn gdp_forward_recur(
+    sess: &Session,
+    desc: &OnecatGdpStepDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gdp_forward_recur(sess.raw(), desc, stream) })?;
+    Ok(())
+}

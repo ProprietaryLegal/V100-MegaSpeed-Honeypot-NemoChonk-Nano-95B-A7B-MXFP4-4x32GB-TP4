@@ -8,7 +8,7 @@ use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use anyhow::Result;
 use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
-use onecat_models::{ForwardOutcome, StepCancelContext, StepInput};
+use onecat_models::{CardRound, ForwardOutcome, StepCancelContext, StepInput};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
@@ -21,6 +21,7 @@ use super::rank_worker_init::{ActiveRankState, RankCtx, query_used_vram, rank_wo
 use super::sampler::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
 };
+use super::shared_noise;
 use super::types::{
     MtpRoundDispatch, OverlapRankState, RankInitReport, StepDispatch, WorkerCmd, WorkerResult,
 };
@@ -31,7 +32,7 @@ use rank_worker_aux::{
     execute_hicache_evicts_lockstep, execute_hicache_prefetches_lockstep,
     execute_state_l2_demotes_lockstep, execute_state_l2_promotes_lockstep,
     execute_state_slab_to_hicache_handoff_lockstep, prepare_step_lockstep,
-    resolve_decode_graph_key, resolve_mtp_graph_bucket, run_mtp_prefill_sync,
+    resolve_decode_graph_key, resolve_mtp_graph_bucket, run_mtp_prefill_sync, sync_in_round,
     sync_tiered_kv_lockstep,
 };
 
@@ -457,34 +458,66 @@ fn execute_rank_mtp_round(
     if want_timing {
         rank_gpu_timer.mark_start(&ctx.sess, stream)?;
     }
-    let (drafts, verify) = st.runner.execute_mtp_round(
-        &ctx.sess,
-        ctx.comm.as_ref(),
-        &st.graph_cache,
-        &dispatch.round,
-        effective_bucket,
-        stream,
-    )?;
-    if dispatch.all_pure_greedy {
-        let gpu_timing = super::telemetry::finish_rank_spec_timing(
-            want_timing,
-            st.runner.as_mut(),
-            rank_gpu_timer,
+    let on_cards = if dispatch.all_pure_greedy || !st.runner.has_shared_noise() {
+        None
+    } else {
+        let seqs = shared_noise::seqs_of(dispatch, |s| st.runner.takes_sampled_round(s));
+        let host = seqs.as_ref().err().copied();
+        st.sampled_rounds.record(host, ctx.rank);
+        seqs.ok()
+    };
+    let round = match &on_cards {
+        Some(seqs) => st.runner.execute_mtp_round_shared_noise(
+            &ctx.sess,
+            ctx.comm.as_ref(),
+            &st.graph_cache,
+            &dispatch.round,
+            seqs,
+            effective_bucket,
             stream,
-        );
-        return Ok(WorkerResult::MtpRound {
-            drafts,
-            verify,
-            accepted_counts: None,
-            logprobs: None,
-            gpu_timing,
-            sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
-        });
+        )?,
+        None => {
+            let (drafts, verify) = st.runner.execute_mtp_round(
+                &ctx.sess,
+                ctx.comm.as_ref(),
+                &st.graph_cache,
+                &dispatch.round,
+                effective_bucket,
+                stream,
+            )?;
+            if dispatch.all_pure_greedy {
+                CardRound::Drawn { drafts, verify }
+            } else {
+                CardRound::ForHost { drafts }
+            }
+        }
+    };
+    if on_cards.is_some() && matches!(round, CardRound::ForHost { .. }) {
+        st.sampled_rounds.given_back += 1;
     }
+    let drafts = match round {
+        CardRound::ForHost { drafts } => drafts,
+        CardRound::Drawn { drafts, verify } => {
+            let gpu_timing = super::telemetry::finish_rank_spec_timing(
+                want_timing,
+                st.runner.as_mut(),
+                rank_gpu_timer,
+                stream,
+            );
+            return Ok(WorkerResult::MtpRound {
+                drafts,
+                verify,
+                accepted_counts: None,
+                logprobs: None,
+                gpu_timing,
+                sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
+            });
+        }
+    };
     let draft_dist = st.runner.take_last_draft_dist();
     let (logits, sharded) = (st.runner.logits_ptr(), st.runner.lm_head_is_sharded());
-    let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
-    let (counts, accepted_tokens, logprobs) = if dispatch.token_masks.is_empty() {
+    let (n_seqs, k1) = rank_worker_aux::verified_width(ctx, dispatch, drafts.len())?;
+    let verdict = if dispatch.token_masks.is_empty() {
         execute_sparse_spec_rejection(
             &ctx.sess,
             ctx.rank,
@@ -524,6 +557,8 @@ fn execute_rank_mtp_round(
             stream,
         )?
     };
+    sync_in_round(ctx, st, dispatch, &verdict, k1, stream)?;
+    let ((counts, accepted_tokens, logprobs), _) = verdict;
     let gpu_timing = super::telemetry::finish_rank_spec_timing(
         want_timing,
         st.runner.as_mut(),

@@ -15,6 +15,7 @@
 namespace {
 
 using onecat::sm70::ceil_div;
+using onecat::sm70::gdp_detail::GdpPath;
 using onecat::sm70::resolve_device;
 
 // ============================================================================
@@ -1147,15 +1148,12 @@ OnecatStatus launch_gdp_recurrence_vec(
 
 }  // namespace
 
-// ============================================================================
-// Public C ABI Export
-// ============================================================================
-
-extern "C" {
-
-OnecatStatus onecat_gdp_forward(OnecatSession sess,
-                                const OnecatGdpStepDesc* desc,
-                                OnecatStream stream) {
+static OnecatStatus gdp_forward_impl(OnecatSession sess,
+                                     const OnecatGdpStepDesc* desc,
+                                     OnecatStream stream, GdpPath path) {
+  const auto status = onecat::sm70::gdp_detail::validate_prompt(sess, desc, path);
+  if (status != ONECAT_OK) return status;
+  const bool prompt = path != GdpPath::Standard;
   if (desc == nullptr) {
     onecat::detail::set_last_error("onecat_gdp_forward: null desc");
     return ONECAT_ERR_INVALID_ARG;
@@ -1284,15 +1282,17 @@ OnecatStatus onecat_gdp_forward(OnecatSession sess,
           static_cast<unsigned int>(
               ceil_div(desc->num_tokens, kConvPrefillTileT)),
           static_cast<unsigned int>(num_c_blocks));
-      gdp_conv1d_k4_prefill_kernel<<<pgrid, 256, 0, cu_stream>>>(
-          qkv_raw_ptr, cw_ptr, cb_ptr, conv_st_ptr, desc->state_slots,
-          desc->query_start_loc, qkv_scratch_ptr, desc->num_seqs,
-          desc->num_tokens, conv_dim, qkv_stride, cw_aligned8);
+      if (prompt) {
+        onecat::sm70::gdp_detail::launch_prompt_conv(*desc, cu_stream);
+      } else {
+        gdp_conv1d_k4_prefill_kernel<<<pgrid, 256, 0, cu_stream>>>(
+            qkv_raw_ptr, cw_ptr, cb_ptr, conv_st_ptr, desc->state_slots,
+            desc->query_start_loc, qkv_scratch_ptr, desc->num_seqs,
+            desc->num_tokens, conv_dim, qkv_stride, cw_aligned8);
+      }
       OnecatStatus st = onecat::detail::check_cuda(
           cudaGetLastError(), "onecat_gdp_forward(conv1d_k4_prefill)");
-      if (st != ONECAT_OK) {
-        return st;
-      }
+      if (st != ONECAT_OK) return st;
       gdp_update_conv_state_kernel<<<static_cast<unsigned int>(conv_seq_ctas),
                                      256, 0, cu_stream>>>(
           qkv_raw_ptr, conv_st_ptr, desc->state_slots, nullptr,
@@ -1300,9 +1300,7 @@ OnecatStatus onecat_gdp_forward(OnecatSession sess,
           num_c_blocks);
       st = onecat::detail::check_cuda(
           cudaGetLastError(), "onecat_gdp_forward(update_conv_state_k4)");
-      if (st != ONECAT_OK) {
-        return st;
-      }
+      if (st != ONECAT_OK) return st;
     } else {
       const bool use_b32 = (desc->num_seqs <= 4 && desc->num_tokens <= 16);
       const bool use_b64 = !use_b32 && (desc->num_seqs <= 8 && desc->num_tokens <= 32);
@@ -1337,9 +1335,7 @@ OnecatStatus onecat_gdp_forward(OnecatSession sess,
       }
       OnecatStatus st = onecat::detail::check_cuda(
           cudaGetLastError(), "onecat_gdp_forward(conv1d_k4_seq)");
-      if (st != ONECAT_OK) {
-        return st;
-      }
+      if (st != ONECAT_OK) return st;
     }
   } else {
     gdp_conv1d_general_kernel<<<static_cast<unsigned int>(conv_seq_ctas), 256,
@@ -1388,10 +1384,11 @@ OnecatStatus onecat_gdp_forward(OnecatSession sess,
           out_ptr, desc->num_seqs, desc->num_tokens, desc->num_k_heads,
           desc->num_v_heads, conv_dim, decay_stride, beta_stride, out_stride,
           qk_l2_eps, desc->decay_lower_bound, clamp_decay, desc->dt_bias_fp32,
-          target_dev, cu_stream, &ran_chunked);
+          target_dev, cu_stream, prompt, &ran_chunked);
       if (st_wy != ONECAT_OK) return st_wy;
     }
     if (!ran_chunked) {
+      if (prompt) return onecat::sm70::gdp_detail::missing_workspace();
       OnecatStatus st = launch_gdp_recurrence_vec<128>(
           qkv_scratch_ptr, decay_ptr, beta_ptr, alog_ptr, desc->dt_bias, ssm_ptr,
           desc->state_slots, desc->out_state_slots, desc->query_start_loc,
@@ -1486,4 +1483,18 @@ OnecatStatus onecat_gdp_forward(OnecatSession sess,
                                     "onecat_gdp_forward(gated_rmsnorm)");
 }
 
-}  // extern "C"
+extern "C" OnecatStatus onecat_gdp_forward(OnecatSession sess,
+                                            const OnecatGdpStepDesc* desc,
+                                            OnecatStream stream) {
+  return gdp_forward_impl(sess, desc, stream, GdpPath::Standard);
+}
+
+extern "C" OnecatStatus onecat_gdp_forward_prompt(
+    OnecatSession sess, const OnecatGdpStepDesc* d, OnecatStream stream) {
+  return gdp_forward_impl(sess, d, stream, GdpPath::Prompt);
+}
+
+extern "C" OnecatStatus onecat_gdp_forward_recur(
+    OnecatSession sess, const OnecatGdpStepDesc* d, OnecatStream stream) {
+  return gdp_forward_impl(sess, d, stream, GdpPath::Recur);
+}

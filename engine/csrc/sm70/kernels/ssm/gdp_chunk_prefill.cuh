@@ -987,6 +987,12 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
   }
 }
 
+}  // namespace onecat::sm70::gdp_detail
+
+#include "gdp_prompt.cuh"
+
+namespace onecat::sm70::gdp_detail {
+
 inline size_t gdp_align256(size_t n) {
   return (n + 255u) & ~static_cast<size_t>(255u);
 }
@@ -1018,7 +1024,7 @@ inline OnecatStatus try_launch_gdp_chunk_prefill(
     int32_t num_v_heads, int32_t conv_dim, int32_t decay_row_stride,
     int32_t beta_row_stride, int32_t out_row_stride, float qk_l2_eps,
     float decay_lower_bound, bool clamp_decay, bool dt_bias_fp32,
-    int target_dev, cudaStream_t cu_stream, bool* ran_chunked) {
+    int target_dev, cudaStream_t cu_stream, bool prompt, bool* ran_chunked) {
   *ran_chunked = false;
   if (sess == nullptr || num_seqs <= 0 || num_seqs > 65535 ||
       num_v_heads <= 0 || num_v_heads * 8 > 65535 || num_tokens < 64 ||
@@ -1095,10 +1101,16 @@ inline OnecatStatus try_launch_gdp_chunk_prefill(
 
     const dim3 rec_grid(static_cast<unsigned int>(num_v_heads * 8),
                         static_cast<unsigned int>(num_seqs));
-    gdp_chunk_recurrent_kernel<<<rec_grid, 128, 0, cu_stream>>>(
-        w_buf, u_buf, k_rev_buf, q_exp_buf, m_qk_buf, g_end_buf, ssm_state,
-        state_slots, query_start_loc, o_f32_scratch, output, num_v_heads,
-        out_row_stride, c_base, cur_chunks);
+    if (prompt) {
+      gdp_prompt_recurrent<<<rec_grid, 128, 0, cu_stream>>>(
+          w_buf, u_buf, k_rev_buf, q_exp_buf, m_qk_buf, g_end_buf, ssm_state,
+          state_slots, query_start_loc, o_f32_scratch, c_base, cur_chunks);
+    } else {
+      gdp_chunk_recurrent_kernel<<<rec_grid, 128, 0, cu_stream>>>(
+          w_buf, u_buf, k_rev_buf, q_exp_buf, m_qk_buf, g_end_buf, ssm_state,
+          state_slots, query_start_loc, o_f32_scratch, output, num_v_heads,
+          out_row_stride, c_base, cur_chunks);
+    }
     st = onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_gdp_forward(chunk_wy_recurrent)");
     if (st != ONECAT_OK) {

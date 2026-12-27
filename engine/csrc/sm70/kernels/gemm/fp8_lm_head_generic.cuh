@@ -169,11 +169,12 @@ __global__ __launch_bounds__(256, 4) void lm_head_int8_qpn8_generic_stage1_kerne
   }
 }
 
-template <int RowGroups, bool kTop2>
+template <int RowGroups, bool kTop2, bool SaveScores = false>
 __global__ __launch_bounds__(256, RowGroups <= 2 ? 3 : 2)
 void lm_head_int4_qpn4_generic_stage1_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
-    const half* __restrict__ input, int n, int valid_n, int m, int k, int vocab_offset) {
+    const half* __restrict__ input, int n, int valid_n, int m, int k, int vocab_offset,
+    half* scores = nullptr) {
   constexpr int kSmRows = (RowGroups > 1) ? (RowGroups * 8) : 1;
   alignas(16) __shared__ float s_part[8][8][33];
   __shared__ float s_best_v[kSmRows];
@@ -298,6 +299,7 @@ void lm_head_int4_qpn4_generic_stage1_kernel(
                (s_part[6][warp][lane] + s_part[7][warp][lane]))
             : -3.402823466e+38f;
         const int32_t orig_id = col_ok ? (vocab_offset + col_base + lane) : 0x7fffffff;
+        if constexpr (SaveScores) scores[col_base + lane] = __float2half_rn(orig_val);
         float val = orig_val;
         int32_t id = orig_id;
 #pragma unroll

@@ -354,6 +354,112 @@ pub fn prefill_push_rs_rms_norm_ag_fp16(
     Ok(())
 }
 
+/// As [`prefill_push_rs_rms_norm_ag_fp16`] without a residual, but every rank receives only its own
+/// quarter of the columns, in `out_local` `[num_tokens, out_stride]`. `desc.hidden_inout` is scratch afterwards.
+#[inline]
+pub fn prefill_push_rs_rms_norm_own_cols_fp16(
+    comm: &Comm,
+    desc: &OnecatCommRmsNormDesc,
+    out_local: DeviceMutPtr,
+    out_stride: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_prefill_push_rs_rms_norm_own_cols_fp16(
+            comm.raw(),
+            desc,
+            out_local.as_mut_ptr(),
+            out_stride,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// As [`prefill_push_rs_rms_norm_ag_fp16`] without a residual and without the gather: only this rank's own rows of
+/// `desc.hidden_inout` hold the normalized sum afterwards.
+#[inline]
+pub fn prefill_own_rows_norm_direct(
+    comm: &Comm,
+    desc: &OnecatCommRmsNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_prefill_own_rows_norm_direct(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// From this rank's `cols_each` columns of all `4 * rows_each` rows (`src`) to all columns of its own rows (`dst`), four ranks. The
+/// ranks store straight into each other's `dst`, so nothing outside `stream` may use it meanwhile.
+#[inline]
+pub fn prefill_rows_to_cols_direct(
+    comm: &Comm,
+    src: DevicePtr,
+    dst: DeviceMutPtr,
+    rows_each: i32,
+    cols_each: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_prefill_rows_to_cols_direct(
+            comm.raw(),
+            src.as_ptr(),
+            dst.as_mut_ptr(),
+            rows_each,
+            cols_each,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Gathers latent rows, expert ids and expert weights of a prompt chunk of which each of four ranks has made `rows_each` rows. The
+/// ranks store straight into each other's buffers, so nothing outside `stream` may use them meanwhile.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn prefill_gather_routes_direct(
+    comm: &Comm,
+    latent: DeviceMutPtr,
+    ids: DeviceMutPtr,
+    weights: DeviceMutPtr,
+    rows_each: i32,
+    latent_dim: i32,
+    top_k: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_prefill_gather_routes_direct(
+            comm.raw(),
+            latent.as_mut_ptr(),
+            ids.as_typed_mut_ptr::<i32>(),
+            weights.as_typed_mut_ptr::<f32>(),
+            rows_each,
+            latent_dim,
+            top_k,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// `flags` of [`prefill_wide_res_rows_fp16`]: the update is complete for this rank's own rows.
+pub const ROWS_UPDATE_OWN: i32 = 1;
+/// The first output is needed for this rank's own rows only.
+pub const ROWS_OUT1_OWN: i32 = 2;
+/// The second output is needed for this rank's own rows only.
+pub const ROWS_OUT2_OWN: i32 = 4;
+
+/// As [`prefill_push_rs_wide_res_rmsnorm_ag_fp16`], leaving out what `flags` say nobody reads (four ranks).
+#[inline]
+pub fn prefill_wide_res_rows_fp16(
+    comm: &Comm,
+    desc: &OnecatCommWideResDesc,
+    flags: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_prefill_wide_res_rows_fp16(comm.raw(), desc, flags, stream) })?;
+    Ok(())
+}
+
 /// Fused AllReduce + gated segment residual add + optional modulated segment RMSNorm (FP16).
 /// Automatically selects the 1-kernel NVLink P2P SP path when full-mesh NVLink P2P is available
 /// and falls back cleanly on PCIe P2P, host-mapped PCIe, NCCL, and single-GPU (`comm == None`).
@@ -421,6 +527,45 @@ pub fn push_1stage_wide_res_rmsnorm_fp16(
     Ok(())
 }
 
+/// The same bytes from one small program for any number of reads.
+#[inline]
+pub fn push_1stage_wide_res_rmsnorm_fp16_slim(
+    comm: &Comm,
+    desc: &OnecatCommWideResDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_1stage_push_wide_res_rmsnorm_fp16_slim(comm.raw(), desc, stream)
+    })?;
+    Ok(())
+}
+
+/// Use direct output stores on a four-rank NVLink mesh for supported prompt chunks.
+pub fn prefill_wide_res_fp16(
+    comm: &Comm,
+    desc: &OnecatCommWideResDesc,
+    flags: i32,
+    direct: bool,
+    stream: OnecatStream,
+) -> Result<()> {
+    if direct
+        && comm.world_size() == 4
+        && comm.has_nvlink_p2p()
+        && desc.hidden_size == 3072
+        && desc.num_tokens <= 4096
+        && !desc.read_logit1.is_null()
+    {
+        check(unsafe {
+            ffi::onecat_comm_prefill_wide_res_fast_fp16(comm.raw(), desc, flags, stream)
+        })?;
+        Ok(())
+    } else if flags != 0 {
+        prefill_wide_res_rows_fp16(comm, desc, flags, stream)
+    } else {
+        prefill_push_rs_wide_res_rmsnorm_ag_fp16(comm, desc, stream)
+    }
+}
+
 pub fn prefill_push_rs_wide_res_rmsnorm_ag_fp16(
     comm: &Comm,
     desc: &OnecatCommWideResDesc,
@@ -449,6 +594,19 @@ pub fn push_1stage_moe_route_sum_rms_norm_fp16(
 ) -> Result<()> {
     check(unsafe {
         ffi::onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(comm.raw(), desc, stream)
+    })?;
+    Ok(())
+}
+
+/// The same bytes from a smaller program.
+#[inline]
+pub fn push_1stage_moe_route_sum_rms_norm_fp16_slim(
+    comm: &Comm,
+    desc: &OnecatCommMoeRouteSumRmsNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16_slim(comm.raw(), desc, stream)
     })?;
     Ok(())
 }

@@ -14,15 +14,16 @@ use onecat_ops::{
 use onecat_plan::AccelerationProfile;
 
 use crate::blocks::{
-    ForwardOutcome, PoolingStrategy, SpecGpuTiming, StepCancelContext, build_dummy_embed_step,
-    pool_and_normalize, read_fp16_hidden_f32,
+    ForwardOutcome, Histograms, PoolingStrategy, SpecGpuTiming, StepCancelContext,
+    build_dummy_embed_step, pool_and_normalize, read_fp16_hidden_f32,
 };
 use crate::{
-    GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepInput,
+    CardRound, GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner,
+    SharedNoiseSpec, StepInput,
 };
 
 use super::prefill_lane::Mistral5PrefillLaneRunner;
-use super::types::{Mistral5ExecView, Mistral5Rank};
+use super::types::{Mistral5ExecView, Mistral5Rank, MtpDraw};
 
 impl ModelRunner for Mistral5Rank {
     fn prepare_step(
@@ -89,6 +90,7 @@ impl ModelRunner for Mistral5Rank {
     ) -> Result<ForwardOutcome> {
         let split = self.split.take();
         let ev = Mistral5ExecView {
+            verify_drops: None,
             split,
             shared: &self.shared,
             scratch: &self.scratch,
@@ -327,9 +329,41 @@ impl ModelRunner for Mistral5Rank {
         crate::blocks::dflash2::discrete_spec_capture_widths(self.mtp_steps())
     }
 
+    fn spec_capture_widths_for_bucket(&self, b: usize) -> Vec<usize> {
+        if self.kstop(1) {
+            return (1..=if b == 1 { 5 } else { 3 }).rev().collect();
+        }
+        self.spec_capture_widths()
+    }
+
     fn set_mtp_capture_width(&mut self, k: usize) {
         if let Some(ref mut mtp) = self.mtp {
             mtp.capture_k = k.clamp(1, mtp.steps.max(1));
+        }
+    }
+
+    fn has_shared_noise(&self) -> bool {
+        self.mtp
+            .as_ref()
+            .is_some_and(|m| m.shared_noise.is_some() || m.sampled_lists.is_some())
+    }
+
+    fn takes_sampled_round(&self, seqs: &[SharedNoiseSpec]) -> bool {
+        self.mtp
+            .as_ref()
+            .is_some_and(|m| m.sampled_lists.is_none() || onecat_ops::word_lists::takes(seqs))
+    }
+
+    fn set_mtp_capture_shared_noise(&mut self, on: bool) {
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.capture_draw = match &mtp.shared_noise {
+                Some(noise) if on && noise.checks_drafts() => {
+                    MtpDraw::CheckedDrafts(Histograms::None)
+                }
+                Some(_) if on => MtpDraw::SharedNoise,
+                None if on && mtp.sampled_lists.is_some() => MtpDraw::WordLists,
+                _ => MtpDraw::Best,
+            };
         }
     }
 
@@ -340,6 +374,9 @@ impl ModelRunner for Mistral5Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.vision.clear_pending();
+        if self.kstop(bucket_size) {
+            return self.prepare_segment(sess, stream);
+        }
         self.prepare_mtp_draft_capture_impl(sess, bucket_size, stream)
     }
 
@@ -413,7 +450,36 @@ impl ModelRunner for Mistral5Rank {
         bucket_size: Option<usize>,
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
-        self.execute_mtp_round_impl(sess, comm, graph_cache, round, bucket_size, stream)
+        self.execute_mtp_round_impl(sess, comm, graph_cache, round, None, bucket_size, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_mtp_round_shared_noise(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        round: &MtpRoundInput,
+        seqs: &[SharedNoiseSpec],
+        bucket_size: Option<usize>,
+        stream: OnecatStream,
+    ) -> Result<CardRound> {
+        let noise = Some(seqs);
+        let (drafts, verify) = self.execute_mtp_round_impl(
+            sess,
+            comm,
+            graph_cache,
+            round,
+            noise,
+            bucket_size,
+            stream,
+        )?;
+        // Only a round handed over leaves the laws of its drafts for the host.
+        Ok(if self.mtp_ref()?.last_draft_dist.is_some() {
+            CardRound::ForHost { drafts }
+        } else {
+            CardRound::Drawn { drafts, verify }
+        })
     }
 
     fn execute_mtp_sync(
@@ -430,6 +496,19 @@ impl ModelRunner for Mistral5Rank {
     #[inline]
     fn mtp_sync_launched_in_round(&self) -> bool {
         self.mtp.as_ref().is_some_and(|m| m.sync_launched_in_round)
+    }
+
+    fn launch_mtp_sync_in_round(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.execute_mtp_sync_impl(sess, comm, graph_cache, sync, stream)?;
+        self.mtp_mut()?.sync_launched_in_round = true;
+        Ok(())
     }
 
     fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
@@ -534,6 +613,7 @@ impl ModelRunner for Mistral5Rank {
         self.prepare_step(sess, step, stream)?;
         let dims = step.forward_dims();
         let ev = Mistral5ExecView {
+            verify_drops: None,
             split: None,
             shared: &self.shared,
             scratch: &self.scratch,

@@ -565,7 +565,11 @@ typedef struct OnecatMoeMxfp4LatentDesc {
   int32_t hidden_size;          // Latent dim (H % 64 == 0)
   int32_t intermediate_size;    // Per-rank expert intermediate dim (I % 64 == 0)
   float clamp_limit;            // > 0: limit * tanh(x / limit) before ReLU^2; <= 0: ReLU^2
-  int32_t scale_mode;           // 0 = MXFP4_E8M0_32, 1 = NVFP4_FP8_16
+  // 0 = MXFP4_E8M0_32, 1 = NVFP4_FP8_16, 2 = MXFP4 shared scale prefill.
+  // 4 = mode 2 with cached W1 activation for 10-of-512, H=768, I=1024.
+  // 5 = mode 4 with two 32-column strips per warp on full groups of 40
+  //     and BM128 on remainders. Supports at most 4096 tokens.
+  int32_t scale_mode;
   bool out_fp32;                // false = FP16 output, true = FP32 output
   bool defer_route_sum;         // Decode (M<=16) only: write FP32 [M*top_k, H] to output, skip sum
   const float* router_logits_fp32;  // Optional [M, E] FP32: fuse sigmoid-bias topk + route plan
@@ -574,6 +578,10 @@ typedef struct OnecatMoeMxfp4LatentDesc {
   float* out_expert_weights;        // Required [M, top_k] when router_logits_fp32 != NULL
   float routed_scale;               // Applied when router_logits_fp32 != NULL
 } OnecatMoeMxfp4LatentDesc;
+
+// Fused small planner with a device count of disabled trailing rows.
+OnecatStatus onecat_moe_mxfp4_qpn_latent_prefix(
+    const OnecatMoeMxfp4LatentDesc* desc, const int32_t* drops, OnecatStream stream);
 
 OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
     const OnecatMoeMxfp4LatentDesc* desc, OnecatStream stream);

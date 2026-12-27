@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — L1 DirectPush 1-Stage Sentinel-Push AR+RMSNorm & Top-1x Argmax (SM70).
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #include "comm/nvlink_comm_common.cuh"
+#include "comm/nvlink_slim_math.cuh"
 
 namespace onecat::comm {
 
@@ -724,6 +725,8 @@ void p2p_allreduce_push_moe_route_sum_rms_norm_fp16_kernel(
   }
 }
 
+#include "comm/nvlink_slim_push.cuh"
+
 // ---- Kernel 9: 2-Hop NVLink LL Top-1 Argmax (TP2/TP4, CUDA-Graph Safe) ----
 // Exchanges packed {float_bits, int32_id} pairs directly across NVLink in
 // log2(WORLD_SIZE) recursive-doubling hops using torn-write-safe 16B LL words
@@ -1118,8 +1121,9 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
   return ONECAT_OK;
 }
 
-OnecatStatus onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
-    OnecatComm comm, const OnecatCommWideResDesc* desc, OnecatStream stream) {
+static OnecatStatus push_wide_res_rmsnorm(
+    OnecatComm comm, const OnecatCommWideResDesc* desc, OnecatStream stream,
+    bool slim) {
   if (!comm || !desc || desc->num_tokens < 0 || desc->hidden_size <= 0 ||
       desc->num_streams < 1) {
     onecat::detail::set_last_error(
@@ -1226,6 +1230,32 @@ OnecatStatus onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
       eps1,
       eps2};
 
+  if (slim && W == 4) {
+    onecat::comm::SlimWideResArgs a{};
+    a.box = onecat::comm::slim_box(g, self);
+    a.update = static_cast<const uint4*>(desc->update_partial);
+    a.streams_in = static_cast<const uint4*>(desc->streams_in);
+    a.streams_out = static_cast<uint4*>(desc->streams_out);
+    a.logit[0] = desc->write_logit;
+    a.logit[1] = desc->retention_logit;
+    a.logit[2] = read_logit1;
+    a.logit[3] = read_logit2;
+    a.norm_weight[0] = reinterpret_cast<const uint4*>(norm_weight1);
+    a.norm_weight[1] = reinterpret_cast<const uint4*>(norm_weight2);
+    a.out[0] = reinterpret_cast<uint4*>(out1);
+    a.out[1] = reinterpret_cast<uint4*>(out2);
+    a.eps[0] = eps1;
+    a.eps[1] = eps2;
+    a.per_h = 1.0f / static_cast<float>(hidden_size);
+    a.max_forget = desc->max_forget;
+    a.rows = num_tokens;
+    a.hidden = hidden_size;
+    a.reads = has_read2 ? 2 : has_read1 ? 1 : 0;
+    onecat::comm::slim_push_wide_res_kernel<<<grid, threads, 0, cu_stream>>>(a);
+    ONECAT_CUDA_CHECK(cudaGetLastError());
+    return ONECAT_OK;
+  }
+
 #define LAUNCH_1STAGE_WIDERES(WS, R1, R2)                                     \
   onecat::comm::p2p_allreduce_push_wide_res_rmsnorm_fp16_kernel<WS, R1, R2>   \
       <<<grid, threads, 0, cu_stream>>>(tbl, args, self)
@@ -1252,9 +1282,19 @@ OnecatStatus onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
   return ONECAT_OK;
 }
 
-OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
+OnecatStatus onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
+    OnecatComm comm, const OnecatCommWideResDesc* desc, OnecatStream stream) {
+  return push_wide_res_rmsnorm(comm, desc, stream, false);
+}
+
+OnecatStatus onecat_comm_1stage_push_wide_res_rmsnorm_fp16_slim(
+    OnecatComm comm, const OnecatCommWideResDesc* desc, OnecatStream stream) {
+  return push_wide_res_rmsnorm(comm, desc, stream, true);
+}
+
+static OnecatStatus push_moe_route_sum_rms_norm(
     OnecatComm comm, const OnecatCommMoeRouteSumRmsNormDesc* desc,
-    OnecatStream stream) {
+    OnecatStream stream, bool slim) {
   if (!comm || !desc || !desc->down_f32 || !desc->expert_ids ||
       !desc->expert_weights || !desc->norm_weight || !desc->output ||
       desc->num_tokens < 0 || desc->num_experts <= 0 || desc->top_k <= 0 ||
@@ -1290,7 +1330,23 @@ OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
   const int32_t threads = std::min<int32_t>(768, ((vec_h + 31) / 32) * 32);
   const int32_t max_grid = (threads <= 384) ? 64 : 32;
   const int32_t grid = std::min<int32_t>(desc->num_tokens, max_grid);
-  if (W == 4) {
+  if (slim && W == 4 && desc->top_k == onecat::comm::kSlimRoutes &&
+      desc->hidden_size <= onecat::comm::kSlimRouteWidth) {
+    onecat::comm::SlimRouteSumArgs a{};
+    a.box = onecat::comm::slim_box(g, comm->rank);
+    a.down = reinterpret_cast<const float4*>(desc->down_f32);
+    a.expert_ids = desc->expert_ids;
+    a.expert_weights = desc->expert_weights;
+    a.norm_weight = static_cast<const uint4*>(desc->norm_weight);
+    a.output = static_cast<uint4*>(desc->output);
+    a.eps = desc->eps;
+    a.per_h = 1.0f / static_cast<float>(desc->hidden_size);
+    a.rows = desc->num_tokens;
+    a.hidden = desc->hidden_size;
+    a.num_experts = desc->num_experts;
+    onecat::comm::slim_push_route_sum_kernel<<<grid, threads, 0, cu_stream>>>(
+        a);
+  } else if (W == 4) {
     onecat::comm::p2p_allreduce_push_moe_route_sum_rms_norm_fp16_kernel<4>
         <<<grid, threads, 0, cu_stream>>>(
             tbl, desc->down_f32, desc->expert_ids, desc->expert_weights,
@@ -1309,6 +1365,18 @@ OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
   }
   ONECAT_CUDA_CHECK(cudaGetLastError());
   return ONECAT_OK;
+}
+
+OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
+    OnecatComm comm, const OnecatCommMoeRouteSumRmsNormDesc* desc,
+    OnecatStream stream) {
+  return push_moe_route_sum_rms_norm(comm, desc, stream, false);
+}
+
+OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16_slim(
+    OnecatComm comm, const OnecatCommMoeRouteSumRmsNormDesc* desc,
+    OnecatStream stream) {
+  return push_moe_route_sum_rms_norm(comm, desc, stream, true);
 }
 
 OnecatStatus onecat_comm_top1x_argmax(OnecatComm comm, const void* local_packed,

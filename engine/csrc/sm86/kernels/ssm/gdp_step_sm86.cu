@@ -778,3 +778,21 @@ extern "C" OnecatStatus onecat_gdp_forward(OnecatSession sess,
   }
   return st;
 }
+
+extern "C" OnecatStatus onecat_gdp_forward_single(OnecatSession,
+    const OnecatGdpStepDesc*, OnecatStream) {
+  onecat::detail::set_last_error("single-launch GDP unavailable on this backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_gdp_forward_prompt(OnecatSession,
+    const OnecatGdpStepDesc*, OnecatStream) {
+  onecat::detail::set_last_error("GDPP requires SM70");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_gdp_forward_recur(OnecatSession,
+    const OnecatGdpStepDesc*, OnecatStream) {
+  onecat::detail::set_last_error("RECUR requires SM70");
+  return ONECAT_ERR_UNSUPPORTED;
+}

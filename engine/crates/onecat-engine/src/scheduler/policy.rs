@@ -8,6 +8,7 @@
 //! (Pure FULL-Graph Decode / SpecDecode vs Pure Prefill) to preserve V100 SM70 CUDA Graphs.
 
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use onecat_plan::SchedulePolicyKind;
@@ -332,7 +333,10 @@ pub(super) struct StepBudgetController {
     budget_cfg: PhaseBudgetConfig,
     seconds_per_token: Option<f64>,
     cost_from_full_step: bool,
-    decode_due: bool,
+    /// Decode rounds still owed before the next prefill chunk (one pipeline stage only).
+    decode_rounds_due: u32,
+    /// Rounds each prefill chunk owes while another request is generating.
+    decode_rounds_per_chunk: NonZeroU32,
     ordinary_due: bool,
     pp_stages: usize,
     burst_phase: BurstPhase,
@@ -353,7 +357,8 @@ impl Default for StepBudgetController {
             budget_cfg: PhaseBudgetConfig::for_pp_stages(1),
             seconds_per_token: None,
             cost_from_full_step: false,
-            decode_due: false,
+            decode_rounds_due: 0,
+            decode_rounds_per_chunk: NonZeroU32::MIN,
             ordinary_due: false,
             pp_stages: 0,
             burst_phase: BurstPhase::DecodeCoalescing,
@@ -389,6 +394,11 @@ impl StepBudgetController {
         self.watermark.set_conservativeness(factor);
     }
 
+    #[inline]
+    pub(super) fn set_decode_rounds_per_chunk(&mut self, rounds: NonZeroU32) {
+        self.decode_rounds_per_chunk = rounds;
+    }
+
     pub(super) fn set_pp_stages(&mut self, stages: usize) {
         self.pp_stages = stages;
         self.budget_cfg = PhaseBudgetConfig::for_pp_stages(stages);
@@ -401,7 +411,7 @@ impl StepBudgetController {
     }
 
     pub(super) fn reset_turns(&mut self) {
-        self.decode_due = false;
+        self.decode_rounds_due = 0;
         self.ordinary_due = false;
         self.burst_phase = BurstPhase::DecodeCoalescing;
         self.pp_tail_hold_steps = 0;
@@ -416,7 +426,7 @@ impl StepBudgetController {
     }
 
     pub(super) fn clear_prefill_turn(&mut self) {
-        self.decode_due = false;
+        self.decode_rounds_due = 0;
         self.burst_phase = BurstPhase::DecodeCoalescing;
     }
 
@@ -459,7 +469,7 @@ impl StepBudgetController {
                 BurstPhase::PrefillBurst { .. } => SchedulerPhase::PrefillBurst,
                 BurstPhase::DecodeYield { .. } => SchedulerPhase::DecodeYield,
             }
-        } else if self.decode_due {
+        } else if self.decode_rounds_due > 0 {
             SchedulerPhase::DecodeYield
         } else {
             SchedulerPhase::PrefillBurst
@@ -511,11 +521,11 @@ impl StepBudgetController {
         now: Instant,
     ) -> bool {
         if self.pp_stages > 1 {
-            let coalesce = self.should_coalesce_in_decode_pp(running, configured_chunk, now);
-            self.decode_due = coalesce;
-            return coalesce;
+            return self.should_coalesce_in_decode_pp(running, configured_chunk, now);
         }
-        std::mem::take(&mut self.decode_due)
+        let due = self.decode_rounds_due > 0;
+        self.decode_rounds_due = self.decode_rounds_due.saturating_sub(1);
+        due
     }
 
     fn should_coalesce_in_decode_pp(
@@ -600,7 +610,11 @@ impl StepBudgetController {
         now: Instant,
     ) {
         if self.pp_stages <= 1 {
-            self.decode_due = mixed;
+            self.decode_rounds_due = if mixed {
+                self.decode_rounds_per_chunk.get()
+            } else {
+                0
+            };
             return;
         }
         let cfg = self.budget_cfg;
@@ -632,7 +646,6 @@ impl StepBudgetController {
         } else {
             self.burst_phase = BurstPhase::PrefillBurst { started_at, chunks };
         }
-        self.decode_due = false;
     }
 
     /// Advances the `DecodeYield` round counter after one yielded Decode step completes.
@@ -854,7 +867,14 @@ impl ContinuousScheduler {
         }
         let allowed = self.adaptive_spec.allowed_ks_for_rows(rows.len())?;
         let dynamic = self.dynamic_spec_enabled();
-        let width = if dynamic {
+        let within_round = self.kstop && rows.len() == 1;
+        let width = if within_round {
+            // Reserve the entire prefix before workers can dispatch any step.
+            if !(1..=5).all(|k| allowed.contains(&k)) {
+                return None;
+            }
+            5
+        } else if dynamic {
             let ids: Vec<_> = rows.iter().map(|&i| self.running[i].req.id).collect();
             let context = rows
                 .iter()
@@ -894,7 +914,7 @@ impl ContinuousScheduler {
         // Resource checks use the chosen geometry, not the configured maximum.
         // Try a legal narrower captured width before giving up a synchronized draft frontier;
         // NEVER emit a width outside `allowed` (Hard Zero-Eager Invariant).
-        let candidates: Vec<usize> = if dynamic {
+        let candidates: Vec<usize> = if dynamic && !within_round {
             let mut c = Vec::with_capacity(allowed.len());
             if allowed.contains(&width) {
                 c.push(width);

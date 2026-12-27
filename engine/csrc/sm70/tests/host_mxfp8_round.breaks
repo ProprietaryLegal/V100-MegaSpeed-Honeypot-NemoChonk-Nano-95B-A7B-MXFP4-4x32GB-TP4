@@ -1,0 +1,6 @@
+0x0007FFFFu + ((bits >> 20) & 1u) ==> 0x00080000u
+0x0007FFFFu + ((bits >> 20) & 1u) ==> 0u
+if (a >= kLargest) return 0x7E; ==> if (a >= 1e30f) return 0x7E;
+a * 512.0f ==> a * 256.0f
+minus ? 0x80u : 0u ==> 0u
+ && bits != 0x7F800000u ==> 

@@ -12,14 +12,13 @@ use onecat_ops::{
     OnecatStream, Session,
 };
 
-use crate::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
-    spec_graph_key,
-};
+use crate::blocks::{Chooses, DraftRows, Histograms, NoiseRows, SharedNoise};
+use crate::{MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput, SharedNoiseSpec, spec_graph_key};
 
-use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed};
-use super::mtp::{MtpCtrlPtrs, MtpStepArgs, MtpStepScratch};
-use super::types::{Mistral5MtpState, Mistral5Rank};
+use super::live_rows::Destination;
+use super::mtp::{MtpStepArgs, MtpStepScratch};
+use super::types::{Mistral5MtpState, Mistral5Rank, MtpCtrlPtrs, MtpDraw};
+use super::word_lists::ListRound;
 
 /// C ABI element offsets inside `h_round_meta` / `d_round_meta` for `onecat_mtp_*`.
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +70,10 @@ fn round_meta_offsets(eff_b: usize, k: usize) -> RoundMetaOffsets {
     }
 }
 
+pub(super) fn single_slot_offset(k: usize) -> usize {
+    round_meta_offsets(1, k).seq_slots
+}
+
 impl Mistral5Rank {
     #[allow(clippy::too_many_arguments)]
     fn fill_dummy_round_meta_tail(
@@ -107,12 +110,14 @@ impl Mistral5Rank {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_mtp_round_impl(
         &mut self,
         sess: &Session,
         comm: Option<&Comm>,
         graph_cache: &GraphCache,
         round: &MtpRoundInput,
+        noise: Option<&[SharedNoiseSpec]>,
         bucket_size: Option<usize>,
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
@@ -120,6 +125,23 @@ impl Mistral5Rank {
         if actual_b == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
+        // With shared noise the card itself chooses every token, so the round runs as a greedy one does.
+        let (draw, for_host) = match noise {
+            Some(seqs) => {
+                let mtp = self.mtp_ref()?;
+                let state = mtp.shared_noise.as_ref();
+                let checks = state.is_some_and(SharedNoise::checks_drafts);
+                let draw = if mtp.sampled_lists.is_some() {
+                    MtpDraw::WordLists
+                } else if checks {
+                    MtpDraw::CheckedDrafts(Histograms::needed(seqs))
+                } else {
+                    MtpDraw::SharedNoise
+                };
+                (draw, false)
+            }
+            None => (MtpDraw::Best, round.materialize_logits),
+        };
         let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
         let (max_k, max_batch_mtp, max_slots) = self
             .mtp_ref()
@@ -133,7 +155,7 @@ impl Mistral5Rank {
             && bucket_size.is_some_and(|b| {
                 b >= actual_b
                     && b <= max_batch_mtp
-                    && graph_cache.has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k))
+                    && graph_cache.has(spec_graph_key(draw.draft_graphs(), b, k, max_k))
                     && graph_cache.has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k))
             });
         let eff_b = if use_graph {
@@ -142,8 +164,29 @@ impl Mistral5Rank {
             actual_b
         };
         ensure!(actual_b <= eff_b && eff_b <= max_batch_mtp, "MTP batch OOB");
+        self.mtp_mut()?.round_draw = draw;
+        if let Some(seqs) = noise {
+            ensure!(
+                seqs.len() == actual_b,
+                "shared noise: {} sequences for a round of {actual_b}",
+                seqs.len()
+            );
+            if draw == MtpDraw::WordLists {
+                self.sampled_lists()?.set_seqs(seqs, eff_b, stream)?;
+            } else {
+                let state = self.mtp_ref()?.shared_noise.as_ref();
+                state
+                    .ok_or_else(|| anyhow::anyhow!("a shared-noise round, but the switch is off"))?
+                    .set_seqs(seqs, eff_b, stream)?;
+            }
+        }
 
         let (actual_verify, off) = (actual_b * k1, round_meta_offsets(eff_b, k));
+        let stopping = self.kstop(eff_b);
+        ensure!(
+            !stopping || k == super::kstop::MAX,
+            "KSTOP requires five reserved drafts"
+        );
         let block_size = self.shared.dsa_kv.block_size.max(1);
         let (dummy_slot, phys_dummy_gdn) = (
             self.shared.dsa_kv.virtual_dummy_block * block_size,
@@ -230,12 +273,13 @@ impl Mistral5Rank {
         }
 
         let dst_stride = self.step_io.max_blocks_per_seq_cap as i32;
-        let use_stochastic = round.materialize_logits
+        let use_stochastic = for_host
             && !round.draft_sampling.is_empty()
             && round.draft_sampling.iter().any(|s| s.temperature > 0.0)
             && self.can_run_stochastic_qpn8_draft(actual_b);
         self.spec_timer.mark_start(sess, stream)?;
         let mut stoch_drafts: Option<Vec<i32>> = None;
+        let mut actual_k = k;
         if use_stochastic {
             let base_max_kv = round
                 .base_kv_lens
@@ -255,11 +299,22 @@ impl Mistral5Rank {
                 &round.draft_sampling,
                 stream,
             )?);
-        } else if use_graph {
-            graph_cache.launch(
-                spec_graph_key(MTP_DRAFT_GRAPH_BASE, eff_b, k, max_k),
+            if let Some(drafts) = &stoch_drafts {
+                actual_k = drafts.len() / actual_b;
+            }
+        } else if stopping {
+            actual_k = self.draft_until_stop(
+                sess,
+                comm,
+                graph_cache,
+                use_graph,
+                round.mtp_seq_slots[0] as usize,
+                round.base_kv_lens[0],
+                dst_stride,
                 stream,
             )?;
+        } else if use_graph && draw.drafts_in_graph() {
+            graph_cache.launch(spec_graph_key(draw.draft_graphs(), eff_b, k, max_k), stream)?;
         } else {
             let base_max_kv = round
                 .base_kv_lens
@@ -268,15 +323,33 @@ impl Mistral5Rank {
                 .copied()
                 .max()
                 .unwrap_or(0);
-            self.run_mtp_draft_steps(sess, comm, eff_b, k, base_max_kv, dst_stride, false, stream)?;
+            self.run_mtp_draft_steps(
+                sess,
+                comm,
+                eff_b,
+                k,
+                base_max_kv,
+                dst_stride,
+                false,
+                draw,
+                stream,
+            )?;
         }
+        if actual_k < k {
+            self.shorten_verify(round.base_kv_lens[0], actual_k, stream)?;
+        }
+        let k = actual_k;
+        let k1 = k + 1;
+        let actual_verify = actual_b * k1;
+        let every_row = for_host || draw.keeps_by_chance();
+        self.decide_live(eff_b, k, round.mtp_seq_slots[0], every_row, stream)?;
         self.spec_timer.mark_after_draft(stream)?;
 
         // Overlap non-greedy draft token D2H on `copy_stream` with the 7.5 ms Target Verify pass
         // so sampling starts immediately without a blocking `stream_sync` before rejection.
         let mut overlapped_draft_d2h = false;
         let n_drafts = actual_b * k;
-        if round.materialize_logits && stoch_drafts.is_none() {
+        if for_host && stoch_drafts.is_none() {
             let copy_stream = sess.copy_stream();
             if !copy_stream.is_null() && copy_stream != stream {
                 let mtp = self.mtp_mut()?;
@@ -309,27 +382,8 @@ impl Mistral5Rank {
 
         let d_hid = DevicePtr::from_buf(&self.scratch.d_hidden);
         let draft_out_cap = self.mtp_ref()?.draft_out_cap;
-        if round.materialize_logits {
-            let rows = actual_verify as i32;
-            if (1..=M8_PACKED_MAX_TOKENS).contains(&rows)
-                && (self.lm_head.is_sharded() || self.shared.ctx.rank == 0)
-                && let Some(ref m8) = self.shared.weights.lm_head_m8
-            {
-                forward_m8_packed(
-                    m8,
-                    d_hid,
-                    DeviceMutPtr::from_buf(&self.lm_head.d_logits),
-                    rows,
-                    stream,
-                )?;
-            } else {
-                let (ws, ws_b) = (
-                    DeviceMutPtr::from_buf(&self.scratch.d_workspace),
-                    self.scratch.d_workspace.len(),
-                );
-                self.lm_head
-                    .project_logits_only(sess, d_hid, rows, ws, ws_b, 32, 0, stream)?;
-            }
+        if for_host {
+            self.run_mtp_verify_scores(sess, actual_verify as i32, stream)?;
             self.spec_timer.mark_after_verify(stream)?;
             if let Some(drafts) = stoch_drafts {
                 return Ok((drafts, Vec::new()));
@@ -352,7 +406,48 @@ impl Mistral5Rank {
 
         let ver_out =
             DeviceMutPtr::from_buf_offset(&self.mtp_ref()?.d_round_out, draft_out_cap * 4);
-        self.run_mtp_lm_head_argmax(sess, comm, d_hid, actual_verify as i32, ver_out, stream)?;
+        let listed = (draw == MtpDraw::WordLists).then(|| ListRound {
+            seqs: actual_b,
+            steps: k,
+            positions: DevicePtr::from_buf(&self.step_io.d_positions),
+        });
+        match (noise, listed) {
+            (Some(_), Some(of)) => {
+                let drafts = DevicePtr::from_buf(&self.mtp_ref()?.d_round_out);
+                self.sampled_lists()?
+                    .check(d_hid, of, drafts, ver_out, stream)?;
+            }
+            (None, _) => self.run_mtp_lm_head_argmax(
+                sess,
+                comm,
+                d_hid,
+                actual_verify as i32,
+                ver_out,
+                stream,
+            )?,
+            // The law of the text is the law of these rows, so they read the exact scores, never a shortlist.
+            (Some(seqs), None) => {
+                self.run_mtp_verify_scores(sess, actual_verify as i32, stream)?;
+                let of = NoiseRows {
+                    rows: actual_verify,
+                    rows_per_seq: k1,
+                    positions: DevicePtr::from_buf(&self.step_io.d_positions),
+                    chooses: Chooses::NextPlace,
+                    histograms: Histograms::needed(seqs),
+                };
+                if let MtpDraw::CheckedDrafts(histograms) = draw {
+                    let drafts = DraftRows {
+                        width: eff_b,
+                        steps: k,
+                        positions: of.positions,
+                        histograms,
+                    };
+                    self.check_mtp_drafts(comm, drafts, actual_b, ver_out, stream)?;
+                } else {
+                    self.choose_with_shared_noise(comm, of, ver_out, stream)?;
+                }
+            }
+        }
 
         // Overlapped in-round MTP_SYNC_GRAPH + single pinned D2H on copy_stream (eliminates
         // post-verify IPC stall & lets non-zero TP ranks stay 100% asynchronous).
@@ -363,7 +458,7 @@ impl Mistral5Rank {
             self.mtp_ref()?.verify_lm_done_ev.record(stream)?;
         }
 
-        let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, max_k);
+        let sync_key = spec_graph_key(draw.sync_graphs(), eff_b, k, max_k);
         let can_launch_sync_in_round =
             use_graph && self.lm_head.can_capture_argmax(comm) && graph_cache.has(sync_key);
         if can_launch_sync_in_round {
@@ -381,14 +476,22 @@ impl Mistral5Rank {
             mtp.sync_launched_in_round = true;
         }
 
-        if !sync_verify_on_host {
-            return Ok((Vec::new(), Vec::new()));
-        }
         let d2h_stream = if can_launch_sync_in_round {
             sess.copy_stream()
         } else {
             stream
         };
+        // Every card asks, and gets the same answer.
+        if let Some(of) = listed {
+            let lists = self.mtp_mut()?.sampled_lists.as_mut();
+            let lists = lists.ok_or_else(|| anyhow::anyhow!("the word lists are gone"))?;
+            if lists.undecided(of, d2h_stream)? {
+                return Ok((self.hand_round_to_host(sess, of, stream)?, Vec::new()));
+            }
+        }
+        if !sync_verify_on_host {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let (n_drafts, mtp) = (actual_b * k, self.mtp_mut()?);
         ensure!(
             draft_out_cap + actual_verify <= mtp.h_round_out.len(),
@@ -405,6 +508,18 @@ impl Mistral5Rank {
         )?;
         mtp.verify_done_ev.record(d2h_stream)?;
         mtp.verify_done_ev.sync()?;
+        if eff_b == 1
+            && k == 3
+            && let Some(rec) = &mut mtp.draft_recorder
+        {
+            rec.save(
+                round.base_kv_lens[0],
+                &mtp.h_round_out[..n_drafts],
+                &mtp.h_round_out[draft_out_cap..draft_out_cap + actual_verify],
+                d2h_stream,
+            )?;
+        }
+        mtp.record_live(eff_b, k)?;
         Ok((
             mtp.h_round_out[..n_drafts].to_vec(),
             mtp.h_round_out[draft_out_cap..draft_out_cap + actual_verify].to_vec(),
@@ -464,7 +579,8 @@ impl Mistral5Rank {
             (eff_b, last_kv, last_g)
         };
 
-        let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, max_k);
+        let draw = self.mtp_ref()?.round_draw;
+        let sync_key = spec_graph_key(draw.sync_graphs(), eff_b, k, max_k);
         if verify_used_graph
             && self.lm_head.can_capture_argmax(comm)
             && max_kv_len <= self.shared.graph_max_kv_len
@@ -475,7 +591,7 @@ impl Mistral5Rank {
             return Ok(());
         }
         let bt_cap = self.step_io.max_blocks_per_seq_cap as i32;
-        self.run_mtp_sync_body(sess, comm, eff_b, k, max_kv_len, bt_cap, stream)
+        self.run_mtp_sync_body(sess, comm, eff_b, k, max_kv_len, bt_cap, draw, stream)
     }
 
     pub(super) fn prepare_mtp_draft_capture_impl(
@@ -501,6 +617,14 @@ impl Mistral5Rank {
         Self::fill_dummy_round_meta_tail(mtp, off, 0, b, k, bs, dummy_slot, dummy_gdn);
         mtp.d_round_meta
             .copy_from_host_slice(&mtp.h_round_meta[..off.total_len], st)?;
+        if mtp.capture_draw != MtpDraw::Best
+            && let Some(noise) = &mtp.shared_noise
+        {
+            noise.set_seqs(&[], b, st)?;
+        }
+        if let Some(lists) = &mtp.sampled_lists {
+            lists.set_seqs(&[], b, st)?;
+        }
         ops_mem::memset_async(DeviceMutPtr::from_buf(&mtp.d_draft_h_in), 0, b * row_b, st)
     }
 
@@ -513,7 +637,13 @@ impl Mistral5Rank {
     ) -> Result<()> {
         let k = self.active_capture_k()?;
         let bt = self.step_io.max_blocks_per_seq_cap as i32;
-        self.run_mtp_draft_steps(sess, comm, b, k, self.shared.graph_max_kv_len, bt, true, st)
+        let draw = self.mtp_ref()?.capture_draw;
+        let max_kv = self.shared.graph_max_kv_len;
+        self.run_mtp_draft_steps(sess, comm, b, k, max_kv, bt, true, draw, st)?;
+        if self.kstop(b) && k < super::kstop::MAX {
+            self.publish_confidence(k - 1, st)?;
+        }
+        Ok(())
     }
 
     pub(super) fn prepare_mtp_verify_capture_impl(
@@ -619,6 +749,7 @@ impl Mistral5Rank {
         k: usize,
         max_kv_len: i32,
         max_blocks_per_seq: i32,
+        draw: MtpDraw,
         stream: OnecatStream,
     ) -> Result<()> {
         let (mtp, ctrl) = (self.mtp_ref()?, self.mtp_ctrl_ptrs(eff_b)?);
@@ -711,12 +842,28 @@ impl Mistral5Rank {
                 stream,
             )?;
         }
-        self.run_mtp_lm_head_argmax(
-            sess,
-            comm,
-            DevicePtr::from_buf(&mtp.d_draft_h_out),
-            eff_b as i32,
-            ctrl.d_next_tok,
+        // With no draft drawn here, `d_next_tok` still holds the round's last draft. It goes to the slot as a first draft
+        // that a later greedy round may refuse, and LIVE is told that nothing is known of it.
+        let drawn = if draw.first_draft_in_round() {
+            0
+        } else {
+            self.run_mtp_draft_head(
+                sess,
+                comm,
+                draw,
+                DevicePtr::from_buf(&mtp.d_draft_h_out),
+                ctrl.d_pos.as_const(),
+                eff_b,
+                ctrl.d_next_tok,
+                stream,
+            )?;
+            eff_b
+        };
+        let slots = DevicePtr::from_buf_offset(&mtp.d_sync_meta, (total + eff_b) * 4);
+        self.remember_live(
+            drawn,
+            Destination::Sync(slots),
+            ctrl.d_next_tok.as_const(),
             stream,
         )?;
         let commit = OnecatMtpCommitSyncDesc {
@@ -742,6 +889,7 @@ impl Mistral5Rank {
     ) -> Result<()> {
         let k = self.active_capture_k()?;
         let bt = self.step_io.max_blocks_per_seq_cap as i32;
-        self.run_mtp_sync_body(sess, comm, b, k, self.shared.graph_max_kv_len, bt, st)
+        let draw = self.mtp_ref()?.capture_draw;
+        self.run_mtp_sync_body(sess, comm, b, k, self.shared.graph_max_kv_len, bt, draw, st)
     }
 }

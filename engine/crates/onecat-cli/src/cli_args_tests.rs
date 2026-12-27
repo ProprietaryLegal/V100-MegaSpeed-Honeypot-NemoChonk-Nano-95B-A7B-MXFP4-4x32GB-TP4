@@ -402,6 +402,7 @@ fn sglang_scheduler_flags_parse_and_validate_across_plan_bench_serve() {
         assert!((sched.schedule_conservativeness - 1.0).abs() < 1e-6);
         assert!((sched.prefix_state_vram_ratio - 0.50).abs() < 1e-6);
         assert_eq!(sched.qsa_index, onecat_plan::QsaIndexMode::ReplicatedFp16);
+        assert_eq!(sched.decode_rounds_per_chunk.get(), 1);
 
         let custom = Cli::try_parse_from([
             "onecat",
@@ -420,6 +421,8 @@ fn sglang_scheduler_flags_parse_and_validate_across_plan_bench_serve() {
             "1.5",
             "--prefix-state-vram-ratio",
             "0.30",
+            "--decode-rounds-per-chunk",
+            "8",
         ])
         .unwrap();
         let sched2 = match custom.command {
@@ -443,6 +446,7 @@ fn sglang_scheduler_flags_parse_and_validate_across_plan_bench_serve() {
         assert!((sched2.schedule_conservativeness - 1.5).abs() < 1e-6);
         assert!((sched2.prefix_state_vram_ratio - 0.30).abs() < 1e-6);
         assert_eq!(sched2.qsa_index, onecat_plan::QsaIndexMode::ShardedInt8);
+        assert_eq!(sched2.decode_rounds_per_chunk.get(), 8);
     }
 
     let bad = Cli::try_parse_from([

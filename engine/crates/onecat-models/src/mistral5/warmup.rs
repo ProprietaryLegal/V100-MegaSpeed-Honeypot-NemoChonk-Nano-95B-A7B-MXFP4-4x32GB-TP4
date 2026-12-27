@@ -5,20 +5,28 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, ensure};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session, device_query};
+use onecat_ops::tensor as ops_tensor;
+use onecat_ops::{
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatSliceCopyDesc, OnecatStream,
+    Session, device_query,
+};
+use tracing::info;
 
 use crate::LinearWeight;
+use crate::blocks::SharedNoise;
 
 use super::m8_pack::{
     MIN_FREE_AFTER_STATIC_M8, estimate_static_m8_bytes, has_static_m8, pack_m8_pair,
     pack_m8_single, pack_m8_triple, pack_mistral5_static_m8_unchecked,
 };
+use super::moe::row_mix_enabled;
 use super::qpn8_qpn4_bytes;
 use super::types::{
-    DownProjRepCache, Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5Rank, StaticM8Dims,
+    DownProjRepCache, Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5MixerWeights,
+    Mistral5Rank, Mistral5Shared, RowFfnWeights, StaticM8Dims,
 };
 
 /// Runs one warmup phase without allowing an early error return to strand peers at a later
@@ -141,6 +149,124 @@ pub(super) fn comm_sync_vram_bounds(
     Ok(out.map(|v| v as usize))
 }
 
+/// Whole shared experts and up-projections on every rank, from the shards of all (`ONECAT_M5_ROW_FFN`). Rows of `w1` are sharded,
+/// so its gather is the matrix; of the other two the columns are, so each shard is copied into its columns. With `ONECAT_M5_ROW_MIX`
+/// also the output projections of the mixers and the dense layers.
+fn gather_row_ffn(
+    sess: &Session,
+    comm: &Comm,
+    sh: &Mistral5Shared,
+    stream: OnecatStream,
+) -> Result<()> {
+    let (h, tp, rank_inter, rank_lat) = (
+        sh.ctx.hidden_size,
+        sh.ctx.tp_size,
+        sh.shared_inter_local,
+        sh.moe_latent_local,
+    );
+    let fp16 = |w: &LinearWeight, n: i32, k: i32| match *w {
+        LinearWeight::Fp16 {
+            weight,
+            n: wn,
+            k: wk,
+        } if (wn, wk) == (n, k) => Ok(weight),
+        _ => Err(anyhow!("ONECAT_M5_ROW_FFN needs FP16 shards of {n} x {k}")),
+    };
+    let half = OnecatDtype::ONECAT_DTYPE_FP16;
+    let mix = row_mix_enabled();
+    let shape = |w: &LinearWeight| match *w {
+        LinearWeight::Fp16 { weight, n, k } => Ok((weight, n, k)),
+        _ => Err(anyhow!(
+            "ONECAT_M5_ROW_MIX needs FP16 output projections and dense layers"
+        )),
+    };
+    let mut cols = rank_inter.max(rank_lat);
+    if mix {
+        for block in &sh.weights.blocks {
+            let out = match &block.mixer {
+                Mistral5MixerWeights::Gdp(gdp) => &gdp.o_proj,
+                Mistral5MixerWeights::Dsa(dsa) => &dsa.o_proj,
+            };
+            cols = cols.max(shape(out)?.2);
+            if let Mistral5FfnWeights::Dense(dense) = &block.ffn {
+                cols = cols.max(shape(&dense.w2)?.2);
+            }
+        }
+    }
+    let tmp = sess.alloc_buffer(h as usize * cols as usize * 2 * tp)?;
+    let columns = |weight: DevicePtr, k: i32| -> Result<DeviceBuffer> {
+        let part = h as usize * k as usize;
+        ops_comm::all_gather(
+            comm,
+            weight,
+            DeviceMutPtr::from_buf(&tmp),
+            part,
+            half,
+            stream,
+        )?;
+        let whole = sess.alloc_buffer(part * 2 * tp)?;
+        for r in 0..tp {
+            let copy = OnecatSliceCopyDesc {
+                src: DevicePtr::from_buf(&tmp).byte_add(r * part * 2).as_ptr(),
+                dst: whole.as_mut_ptr(),
+                num_rows: h,
+                copy_cols: k,
+                src_stride: k,
+                src_col_off: 0,
+                dst_stride: k * tp as i32,
+                dst_col_off: r as i32 * k,
+            };
+            ops_tensor::tensor_slice_copy_fp16(&copy, stream)?;
+        }
+        Ok(whole)
+    };
+    let rows = |weight: DevicePtr, n: i32| -> Result<DeviceBuffer> {
+        let part = n as usize * h as usize;
+        let whole = sess.alloc_buffer(part * 2 * tp)?;
+        ops_comm::all_gather(
+            comm,
+            weight,
+            DeviceMutPtr::from_buf(&whole),
+            part,
+            half,
+            stream,
+        )?;
+        Ok(whole)
+    };
+    for block in &sh.weights.blocks {
+        if mix {
+            let (out, slot) = match &block.mixer {
+                Mistral5MixerWeights::Gdp(gdp) => (&gdp.o_proj, &gdp.o_whole),
+                Mistral5MixerWeights::Dsa(dsa) => (&dsa.o_proj, &dsa.o_whole),
+            };
+            if slot.get().is_none() {
+                let (weight, n, k) = shape(out)?;
+                ensure!(n == h, "output projection of {n} rows, not {h}");
+                let _ = slot.set(columns(weight, k)?);
+            }
+            if let Mistral5FfnWeights::Dense(dense) = &block.ffn
+                && dense.whole.get().is_none()
+            {
+                let inter = sh.dense_inter_local;
+                let w1 = rows(fp16(&dense.w1, inter, h)?, inter)?;
+                let w2 = columns(fp16(&dense.w2, h, inter)?, inter)?;
+                let _ = dense.whole.set((w1, w2));
+            }
+        }
+        let Mistral5FfnWeights::LatentMoE(ref moe) = block.ffn else {
+            continue;
+        };
+        if moe.row_ffn.get().is_some() {
+            continue;
+        }
+        let w1 = rows(fp16(&moe.shared_w1, rank_inter, h)?, rank_inter)?;
+        let w2 = columns(fp16(&moe.shared_w2, h, rank_inter)?, rank_inter)?;
+        let up = columns(fp16(&moe.up_proj, h, rank_lat)?, rank_lat)?;
+        let _ = moe.row_ffn.set(RowFfnWeights { w1, w2, up });
+    }
+    ops_mem::stream_sync(stream)
+}
+
 pub(super) fn warmup_mistral5_lockstep(
     rank: &mut Mistral5Rank,
     sess: &Session,
@@ -156,7 +282,11 @@ pub(super) fn warmup_mistral5_lockstep(
         if rank.lm_head.is_sharded() || rank.mtp.is_some() {
             let _ = rank.lm_head.ensure_p2p_ll_ready(comm, false)?;
         }
-        return Ok(());
+        ensure!(
+            !rank.mtp.as_ref().is_some_and(|m| m.wants_lists),
+            "ONECAT_M5_SAMPLED needs four cards"
+        );
+        return check_shared_noise(rank);
     };
 
     lockstep_phase(barrier, abort, || {
@@ -204,6 +334,7 @@ pub(super) fn warmup_mistral5_lockstep(
                     {
                         pack_m8_triple(
                             sess,
+                            &sh.weights.dense,
                             DevicePtr::from_buf(&dst),
                             latent_dim as i32,
                             moe.gate_weight,
@@ -219,6 +350,7 @@ pub(super) fn warmup_mistral5_lockstep(
                     let down_gate_m8 = if down_gate_shared_m8.is_none() {
                         pack_m8_pair(
                             sess,
+                            &sh.weights.dense,
                             DevicePtr::from_buf(&dst),
                             latent_dim as i32,
                             moe.gate_weight,
@@ -232,6 +364,7 @@ pub(super) fn warmup_mistral5_lockstep(
                     let rep_m8 = if down_gate_shared_m8.is_none() && down_gate_m8.is_none() {
                         pack_m8_single(
                             sess,
+                            &sh.weights.dense,
                             DevicePtr::from_buf(&dst),
                             latent_dim as i32,
                             hidden as i32,
@@ -253,6 +386,9 @@ pub(super) fn warmup_mistral5_lockstep(
                 if let Mistral5FfnWeights::LatentMoE(ref moe) = block.ffn {
                     gather_one(moe)?;
                 }
+            }
+            if tp == 4 && super::moe::row_ffn_enabled() {
+                gather_row_ffn(sess, comm_ref, sh, stream)?;
             }
             if let Some(ref mtp_w) = sh.weights.mtp {
                 gather_one(&mtp_w.moe)?;
@@ -338,6 +474,52 @@ pub(super) fn warmup_mistral5_lockstep(
         {
             pack_mistral5_static_m8_unchecked(sess, &mut shared_mut.weights, m8_dims, stream)?;
         }
+        if rank.scratch.beside.is_some() {
+            let view = rank.exec_view();
+            let blocks = rank
+                .shared
+                .weights
+                .blocks
+                .iter()
+                .filter(|b| view.beside_job(b, comm, 4).is_some())
+                .count();
+            let rank = rank.shared.ctx.rank;
+            if blocks == 0 {
+                tracing::warn!(
+                    rank,
+                    "ONECAT_M5_MOE_BESIDE=1 inactive, no eligible GDP blocks"
+                );
+            } else {
+                tracing::info!(
+                    rank,
+                    blocks,
+                    "ONECAT_M5_MOE_BESIDE=1 enabled for packed GDP blocks"
+                );
+            }
+        }
         Ok(())
-    })
+    })?;
+    lockstep_phase(barrier, abort, || check_shared_noise(rank))?;
+    lockstep_phase(barrier, abort, || rank.create_sampled_lists(sess, stream))?;
+    lockstep_phase(barrier, abort, || rank.link_sampled_lists(comm_ref))
+}
+
+/// With the switch on, a card that cannot draw with shared noise stops the start.
+fn check_shared_noise(rank: &Mistral5Rank) -> Result<()> {
+    let Some(noise) = rank.mtp.as_ref().and_then(|m| m.shared_noise.as_ref()) else {
+        return Ok(());
+    };
+    SharedNoise::check_head(&rank.lm_head)?;
+    ensure!(
+        !rank.kstop(1),
+        "ONECAT_M5_KSTOP and ONECAT_M5_SHARED_NOISE do not go together: KSTOP stops greedy drafts only"
+    );
+    if rank.shared.ctx.rank == 0 {
+        info!(
+            exact_head = rank.shared.weights.lm_head_m8.is_some(),
+            checked_drafts = noise.checks_drafts(),
+            "ONECAT_M5_SHARED_NOISE is on: sampled rounds draw their drafts and tokens on the cards"
+        );
+    }
+    Ok(())
 }

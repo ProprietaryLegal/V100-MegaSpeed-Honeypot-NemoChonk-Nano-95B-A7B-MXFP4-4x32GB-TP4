@@ -1121,6 +1121,18 @@ OnecatStatus try_launch_dcp_mqa_prefill_tc16_d256_sm86(
     int32_t tk_stride, cudaStream_t cu_stream, bool* launched);
 }
 
+extern "C" OnecatStatus onecat_attn_dcp_token_sparse_mqa_peer(
+    OnecatComm, const OnecatDcpTokenSparseMqaDesc*, OnecatStream) {
+  onecat::detail::set_last_error("Peer prompt MQA unavailable on this backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_attn_dcp_token_sparse_mqa_pair(
+    const OnecatDcpTokenSparseMqaDesc*, OnecatStream) {
+  onecat::detail::set_last_error("Paired prompt MQA unavailable on this backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
 extern "C" OnecatStatus onecat_attn_dcp_token_sparse_mqa(
     const OnecatDcpTokenSparseMqaDesc* desc, OnecatStream stream) {
   if (!desc || !desc->q || !desc->k_cache || !desc->v_cache ||

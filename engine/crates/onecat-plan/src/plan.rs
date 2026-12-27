@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure deterministic SM70ExecutionPlan resolver.
 
+use std::num::NonZeroU32;
+
 use anyhow::{Result, bail};
 use onecat_ops::DeviceInfo;
 use serde::{Deserialize, Serialize};
@@ -25,18 +27,7 @@ use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concu
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
 
 pub use crate::capacity::{ContextCapacityBounds, VramBudget};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct KernelSelection {
-    pub gemm: String,
-    pub attention: String,
-    pub moe: String,
-    pub ssm: String,
-    pub kv_codec: String,
-    pub comm: String,
-    pub sampler: String,
-}
-
+pub use crate::config::KernelSelection;
 pub use crate::inkling2_layout::LoopBlendSelection;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,11 +52,15 @@ pub struct SM70ExecutionPlan {
     pub max_concurrency: usize,
     pub prefill_chunk: usize,
     pub enable_cudagraph: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moe_beside: bool,
     pub enable_prefix_cache: bool,
     #[serde(default)]
     pub gpu_memory_util: f32,
     pub hicache_cpu_gb: f32,
     pub spec_dynamic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_rows: Option<crate::LiveRows>,
     pub mtp_steps: usize,
     pub graph_buckets: Vec<usize>,
     pub kernels: KernelSelection,
@@ -176,6 +171,9 @@ impl SM70ExecutionPlan {
         }
         if config.pp_size == 0 {
             bail!("pp_size must be >= 1");
+        }
+        if config.pp_size > 1 && scheduler.decode_rounds_per_chunk > NonZeroU32::MIN {
+            bail!("--decode-rounds-per-chunk needs --pp 1: pipeline stages take their own turns");
         }
         if config.pp_size > 1 && !model_cfg.family.supports_pipeline_parallel() {
             bail!(
@@ -533,16 +531,28 @@ impl SM70ExecutionPlan {
             }
         };
         let kernels = KernelSelection {
+            slim_attention: model_cfg.family == ModelFamily::Mistral5
+                && arch_tag == "sm70"
+                && config.slim_attention()?,
             gemm: map_arch(gemm_kernel),
             attention: map_arch(attn_kernel),
             moe: map_arch(moe_kernel),
+            mxfp4_shared_scale: arch_tag == "sm70"
+                && model_cfg.family == ModelFamily::Mistral5
+                && model_cfg.quant_scheme == QuantScheme::Mxfp4
+                && EngineConfig::mxfp4_shared_scale()?,
+            mxfp4_xpp: config.mxfp4_xpp(arch_tag, model_cfg)?,
+            mxfp4_experts: config.mxfp4_experts(arch_tag, model_cfg)?,
             ssm: map_arch(ssm_kernel),
+            gdp_single: model_cfg.family == ModelFamily::Mistral5
+                && config.gdp_single(target_arch)?,
             kv_codec: kv_codec.as_str().to_string(),
             comm: map_arch(comm_kernel),
             sampler: map_arch("sm70_gpu_sampler_topk_topp"),
         };
 
-        let accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
+        let mut accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
+        let live_rows = config.live_rows(model_cfg.family, &mut accel)?;
         let mtp_steps = if accel.spec.active
             && matches!(
                 accel.spec.policy,
@@ -613,8 +623,8 @@ impl SM70ExecutionPlan {
                 vram.kv_capacity_tokens,
             );
         }
-        let spec_dynamic =
-            accel.spec.active && spec_dynamic_active(config, model_cfg, accel.spec_draft_steps);
+        let spec_dynamic = matches!(live_rows, Some(crate::LiveRows::KStop))
+            || accel.spec.active && spec_dynamic_active(config, model_cfg, accel.spec_draft_steps);
         let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
             config.pack_dir.as_path()
         } else {
@@ -755,10 +765,14 @@ impl SM70ExecutionPlan {
             max_concurrency: resolved_max_concurrency,
             prefill_chunk: resolved_prefill_chunk,
             enable_cudagraph: config.enable_cudagraph,
+            moe_beside: model_cfg.family == ModelFamily::Mistral5
+                && arch_tag == "sm70"
+                && config.moe_beside()?,
             enable_prefix_cache: config.enable_prefix_cache,
             gpu_memory_util: config.gpu_memory_util,
             hicache_cpu_gb,
             spec_dynamic,
+            live_rows,
             mtp_steps,
             graph_buckets,
             kernels,

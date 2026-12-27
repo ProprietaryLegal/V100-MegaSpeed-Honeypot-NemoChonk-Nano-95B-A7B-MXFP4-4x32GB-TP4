@@ -739,3 +739,39 @@ fn sjf_short_request_fast_lane_and_tight_lpm_wait_and_queue_telemetry() {
     assert!(sched.last_queue_wait_ms() >= 0.0 && sched.last_queue_wait_ms().is_finite());
     assert!(sched.avg_queue_wait_ms() >= 0.0 && sched.avg_queue_wait_ms().is_finite());
 }
+
+#[test]
+fn live_rows_only_commit_the_intact_state_and_kv_prefix() {
+    let tok = dummy_tokenizer();
+    for keep in 0..=3 {
+        let kv = PagedKvPool::new(32, 4, true);
+        let mut sched = ContinuousScheduler::new(kv, 8, 4, 32, 128, true, 3, 4, vec![127])
+            .with_model_family(ModelFamily::Mistral5)
+            .with_spec_dynamic(false);
+        let (req, _rx) = make_req(1, vec![10, 11, 12], 32, None, 0);
+        sched.enqueue(req);
+        let Some(ScheduledWork::Standard(prompt)) = sched.schedule_next() else {
+            panic!("expected prefill");
+        };
+        sched.commit_step(&prompt, &[13], &tok);
+        let Some(ScheduledWork::MtpRound(mtp)) = sched.schedule_next() else {
+            panic!("expected MTP");
+        };
+        // Every prediction would match, including token zero at the cut.
+        let mut drafts = [0, 21, 22];
+        for word in &mut drafts[keep..] {
+            *word = !*word;
+        }
+        let verify = [0, 21, 22, 23];
+        let (_, sync) = sched.commit_mtp_round(&mtp, &drafts, &verify, Some(1), &tok);
+        let sync = sync.unwrap();
+        assert_eq!(sync.accept_indices, vec![keep as i32]);
+        assert_eq!(sched.running[0].gdn_slot, mtp.round.out_state_slots[keep]);
+        assert_eq!(sched.running[0].kv_len, 4 + keep);
+        assert_eq!(sync.sync_tokens[..=keep], verify[..=keep]);
+        assert!(sync.sync_tokens[keep + 1..].iter().all(|&x| x == 0));
+    }
+}
+
+#[path = "kstop_tests.rs"]
+mod kstop_tests;

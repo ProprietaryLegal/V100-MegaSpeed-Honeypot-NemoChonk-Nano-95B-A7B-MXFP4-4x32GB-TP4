@@ -5,19 +5,23 @@
 
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{Result, bail};
-use onecat_ops::{DeviceBuffer, DevicePtr, Event, OnecatKvCodec, PinnedBuf};
+use anyhow::{Result, bail, ensure};
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatKvCodec, PinnedBuf};
 use onecat_weights::WeightArena;
 
 use onecat_plan::ModelConfig;
 
+use crate::blocks::{Histograms, SharedNoise, SplitSave, SplitSavePlan};
 use crate::blocks::{
     HybridGdnPool, LmHeadWeight, ModelContext, SpecGpuTimer, StepDeviceStaging, UnifiedLmHead,
     VocabParallelEmbed,
 };
-use crate::blocks::{SplitSave, SplitSavePlan};
-use crate::{DraftTopKDist, LinearWeight};
+use crate::{
+    DraftTopKDist, LinearWeight, MTP_DRAFT_GRAPH_BASE, MTP_NOISE_DRAFT_GRAPH_BASE,
+    MTP_NOISE_SYNC_GRAPH_BASE, MTP_SYNC_GRAPH_BASE,
+};
 
+use super::dense::Dense;
 use super::m8_pack::{PackedDsaFusedM8, PackedFp16M8};
 use crate::blocks::SpecStochasticScratch;
 
@@ -116,6 +120,8 @@ pub(super) struct Mistral5GdpWeights {
     pub(super) o_proj: LinearWeight,
     /// Optional exact-FP16 M8-packed `o_proj` for `1 <= M <= 32` decode/verify.
     pub(super) o_proj_m8: Option<PackedFp16M8>,
+    /// Whole `o_proj` for prompt chunks by rows (`ONECAT_M5_ROW_MIX`), gathered in `warmup_comm`.
+    pub(super) o_whole: OnceLock<DeviceBuffer>,
 }
 
 /// GPU-resident weights for one 4-head NoPE DSA lightning indexer (replicated across TP/DCP).
@@ -139,6 +145,8 @@ pub(super) struct Mistral5DsaWeights {
     /// `[hidden_size, local_q_heads * head_dim]` row-sharded output projection.
     pub(super) o_proj: LinearWeight,
     pub(super) o_proj_m8: Option<PackedFp16M8>,
+    /// Whole `o_proj`, as in [`Mistral5GdpWeights`].
+    pub(super) o_whole: OnceLock<DeviceBuffer>,
     pub(super) indexer: Mistral5DsaIndexerWeights,
 }
 
@@ -152,6 +160,18 @@ pub(super) struct Mistral5DenseFfnWeights {
     pub(super) w1_m8: Option<PackedFp16M8>,
     pub(super) w2: LinearWeight,
     pub(super) w2_m8: Option<PackedFp16M8>,
+    /// Whole `[w1, w2]` for prompt chunks by rows (`ONECAT_M5_ROW_MIX`), gathered in `warmup_comm`.
+    pub(super) whole: OnceLock<(DeviceBuffer, DeviceBuffer)>,
+}
+
+/// The matrices each rank needs to run the shared expert and the up-projection on its own rows of a prompt chunk.
+pub(super) struct RowFfnWeights {
+    /// `[shared_inter, hidden]`
+    pub(super) w1: DeviceBuffer,
+    /// `[hidden, shared_inter]`
+    pub(super) w2: DeviceBuffer,
+    /// `[hidden, latent_dim]`
+    pub(super) up: DeviceBuffer,
 }
 
 /// TP-replicated `down_proj` FP16 weight + exact-FP16 M8-packed copies initialized once in
@@ -181,6 +201,8 @@ pub(super) struct Mistral5LatentMoEWeights {
     /// TP-replicated `down_proj` + fused `[down_proj_rep (FP16), gate (FP32)]` M8 cache populated
     /// once during `warmup_comm` before any concurrent Mini-PD Prefill Lane execution.
     pub(super) down_rep_cache: OnceLock<DownProjRepCache>,
+    /// Whole (not sharded) shared expert and up-projection for prompt chunks (`ONECAT_M5_ROW_FFN`), gathered in `warmup_comm`.
+    pub(super) row_ffn: OnceLock<RowFfnWeights>,
     /// `[latent_dim]` FP16 replicated latent RMSNorm weight.
     pub(super) routed_norm: DevicePtr,
     /// `[hidden_size, latent_local]` row-sharded up-projection (fused with `shared_w2` AllReduce).
@@ -247,6 +269,7 @@ pub(super) struct Mistral5Weights {
     pub(super) vocab_offset: i32,
     pub(super) blocks: Vec<Mistral5BlockWeights>,
     pub(super) mtp: Option<Mistral5MtpWeights>,
+    pub(super) dense: Dense,
 }
 
 /// Per-layer DCP-sharded paged KV + INT8 DSA indexer key cache buffers.
@@ -278,6 +301,8 @@ pub(super) struct Mistral5DsaKvPool {
 
 /// Runtime scratch buffers for all 40 blocks + DSA indexer + DCP + LatentMoE (zero runtime alloc).
 pub(super) struct Mistral5Scratch {
+    pub(super) beside: Option<super::beside::Beside>,
+    pub(super) row_beside: Option<super::row_beside::RowBeside>,
     pub(super) d_hidden: DeviceBuffer,
     pub(super) d_streams: DeviceBuffer,
     pub(super) d_norm1: DeviceBuffer,
@@ -286,6 +311,8 @@ pub(super) struct Mistral5Scratch {
     pub(super) d_update_tmp: DeviceBuffer,
     pub(super) d_qkv_gate: DeviceBuffer,
     pub(super) d_conv_scratch: DeviceBuffer,
+    /// One u32 per head for up to three sequences, private to each stream.
+    pub(super) d_gdp_done: Option<DeviceBuffer>,
     pub(super) d_gdp_out: DeviceBuffer,
     pub(super) d_o_f32: DeviceBuffer,
     pub(super) d_dsa_qkv: DeviceBuffer,
@@ -326,6 +353,7 @@ pub(super) struct Mistral5ScratchCfg {
     pub(super) max_bt: usize,
     pub(super) idx_stride: usize,
     pub(super) gdp_conv_dim: usize,
+    pub(super) gdp_single: bool,
     pub(super) hidden_size: usize,
     pub(super) wide_streams: usize,
     pub(super) local_q_heads: usize,
@@ -350,6 +378,7 @@ impl Mistral5ScratchCfg {
         cfg: &ModelConfig,
         dims: [usize; 7],
         local_kv_heads: usize,
+        gdp_single: bool,
     ) -> Self {
         let [
             tp,
@@ -368,6 +397,7 @@ impl Mistral5ScratchCfg {
             max_bt,
             idx_stride,
             gdp_conv_dim,
+            gdp_single,
             hidden_size: cfg.hidden_size.max(1),
             wide_streams: cfg.wide_residual_streams.max(1),
             local_q_heads: (cfg.num_attention_heads / tp).max(1),
@@ -395,6 +425,7 @@ impl Mistral5ScratchCfg {
 /// The shared FP16 KV + INT8 indexer layer lives in `Mistral5Shared::mtp_kv_layer` so Main Path
 /// and Same-GPU Mini-PD Prefill Lane populate disjoint positions safely in parallel.
 pub(super) struct Mistral5MtpState {
+    pub(super) live: Option<super::live_rows::Live>,
     pub(super) steps: usize,
     pub(super) max_batch: usize,
     pub(super) capture_k: usize,
@@ -411,6 +442,7 @@ pub(super) struct Mistral5MtpState {
     /// `[max_batch, hidden_size]` FP16 draft step input/output hidden buffers.
     pub(super) d_draft_h_in: DeviceBuffer,
     pub(super) d_draft_h_out: DeviceBuffer,
+    pub(super) draft_recorder: Option<super::record::DraftRecorder>,
     /// `[max_batch * (K + 1), hidden_size]` FP16 saved target verify post-norm hidden states.
     pub(super) d_verify_hidden: DeviceBuffer,
     pub(super) d_draft_tokens_in: DeviceBuffer,
@@ -440,6 +472,68 @@ pub(super) struct Mistral5MtpState {
     /// Lazy scratch & last-round Top-32 draft distribution for lossless stochastic drafting (`T > 0`).
     pub(super) stochastic: Option<SpecStochasticScratch>,
     pub(super) last_draft_dist: Option<DraftTopKDist>,
+    /// Present when `ONECAT_M5_SHARED_NOISE` is on.
+    pub(super) shared_noise: Option<SharedNoise>,
+    /// `ONECAT_M5_SAMPLED` is on: the start makes `sampled_lists`, or fails.
+    pub(super) wants_lists: bool,
+    pub(super) sampled_lists: Option<super::word_lists::SampledLists>,
+    /// How the round under way chooses its tokens; its sync goes on the same way.
+    pub(super) round_draw: MtpDraw,
+    pub(super) capture_draw: MtpDraw,
+}
+
+/// How the tokens of a speculative round are chosen on the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MtpDraw {
+    /// The best word. Also the drafts of a round whose tokens the host draws.
+    Best,
+    /// Drafts and tokens drawn with one noise; a draft is kept where both name the same word.
+    SharedNoise,
+    /// Drafts drawn with noise of their own and kept by their chances. Their number of histograms is the round's.
+    CheckedDrafts(Histograms),
+    /// As `CheckedDrafts`, with every law held as a list of words.
+    WordLists,
+}
+
+impl MtpDraw {
+    pub(super) const fn draft_graphs(self) -> u64 {
+        match self {
+            Self::Best => MTP_DRAFT_GRAPH_BASE,
+            // One process has only one of the three.
+            Self::SharedNoise | Self::CheckedDrafts(_) | Self::WordLists => {
+                MTP_NOISE_DRAFT_GRAPH_BASE
+            }
+        }
+    }
+
+    pub(super) const fn sync_graphs(self) -> u64 {
+        match self {
+            Self::Best => MTP_SYNC_GRAPH_BASE,
+            Self::SharedNoise | Self::CheckedDrafts(_) | Self::WordLists => {
+                MTP_NOISE_SYNC_GRAPH_BASE
+            }
+        }
+    }
+
+    /// Whether the captured draft graph is this round's. It exchanges no histograms.
+    pub(super) const fn drafts_in_graph(self) -> bool {
+        !matches!(
+            self,
+            Self::CheckedDrafts(Histograms::Two | Histograms::Three)
+        )
+    }
+
+    /// Checked drafts are all drawn in the round that checks them, the first one too, so its sync draws none for the
+    /// next.
+    pub(super) const fn first_draft_in_round(self) -> bool {
+        self.keeps_by_chance()
+    }
+
+    /// A draft of these may be dropped by its check alone: one dropped for its own chance would bend the law, because
+    /// its place, drawn anew, would then favour likely words.
+    pub(super) const fn keeps_by_chance(self) -> bool {
+        matches!(self, Self::CheckedDrafts(_) | Self::WordLists)
+    }
 }
 
 impl Mistral5MtpState {
@@ -528,6 +622,10 @@ pub(super) fn compute_bt_row_delta(
 /// Thread-safe read-only weights, KV arenas & GDP pool shared between `Mistral5Rank` (Main Path)
 /// and `Mistral5PrefillLaneRunner` (Same-GPU Mini-PD Prefill Lane) via `Arc<Mistral5Shared>`.
 pub(super) struct Mistral5Shared {
+    pub(super) wide_direct: bool,
+    pub(super) slim_attention: bool,
+    pub(super) share_prompt_picks: bool,
+    pub(super) peer_prompt: bool,
     pub(super) ctx: ModelContext,
     pub(super) weights: Mistral5Weights,
     pub(super) gdn_pool: HybridGdnPool,
@@ -545,6 +643,8 @@ pub(super) struct Mistral5Shared {
     pub(super) gdp_k_dim: i32,
     pub(super) gdp_v_dim: i32,
     pub(super) gdp_rank: i32,
+    pub(super) gdp_single: bool,
+    pub(super) gdp_prompt: onecat_plan::config::GdpPrompt,
     pub(super) gdp_conv_kernel: i32,
     pub(super) gdp_conv_dim_local: i32,
     pub(super) num_experts: i32,
@@ -552,6 +652,9 @@ pub(super) struct Mistral5Shared {
     pub(super) moe_latent_dim: i32,
     pub(super) moe_latent_local: i32,
     pub(super) moe_inter_local: i32,
+    pub(super) mxfp4_shared_scale: bool,
+    pub(super) mxfp4_xpp: bool,
+    pub(super) mxfp4_experts: bool,
     pub(super) shared_inter_local: i32,
     pub(super) dense_inter_local: i32,
     pub(super) moe_routed_scale: f32,
@@ -577,6 +680,7 @@ impl Mistral5Shared {
             max_bt: self.max_blocks_per_seq_cap,
             idx_stride: self.idx_score_stride,
             gdp_conv_dim: self.gdp_conv_dim_local.max(1) as usize,
+            gdp_single: self.gdp_single,
             hidden_size: self.ctx.hidden_size.max(1) as usize,
             wide_streams: self.wide_streams.max(1) as usize,
             local_q_heads: self.local_q_heads.max(1) as usize,
@@ -656,6 +760,7 @@ pub(super) fn even_rows(num_tokens: i32, tp_size: usize) -> i32 {
 /// Zero-copy borrowed execution view uniting shared weights/arenas with per-lane private scratch
 /// (`Mistral5Rank` sets `allow_fused_1stage_ar = true`; `Mistral5PrefillLaneRunner` sets `false`).
 pub(super) struct Mistral5ExecView<'a> {
+    pub(super) verify_drops: Option<DevicePtr>,
     pub(super) split: Option<SplitSave>,
     pub(super) shared: &'a Mistral5Shared,
     pub(super) scratch: &'a Mistral5Scratch,
@@ -690,6 +795,7 @@ pub(super) struct Mistral5RuntimeAlloc {
 /// Full rank-local Mistral 5 (`NemoChonk`) execution engine implementing `ModelRunner`.
 pub struct Mistral5Rank {
     pub(super) shared: Arc<Mistral5Shared>,
+    pub(super) draft_head: Option<super::draft_head::DraftHead>,
     pub(super) lm_head: UnifiedLmHead,
     pub(super) step_io: StepDeviceStaging,
     pub(super) scratch: Mistral5Scratch,
@@ -712,6 +818,7 @@ impl Mistral5Rank {
     #[inline]
     pub(super) fn exec_view(&self) -> Mistral5ExecView<'_> {
         Mistral5ExecView {
+            verify_drops: None,
             split: None,
             shared: &self.shared,
             scratch: &self.scratch,
@@ -720,5 +827,35 @@ impl Mistral5Rank {
             d_embed_local_ids: None,
             allow_fused_1stage_ar: true,
         }
+    }
+}
+
+/// Tiny 256B-aligned MTP control buffers carved from `self.scratch.d_streams` (idle during
+/// single-stream MTP Draft and MTP Sync). `d_q_start[0..eff_b]` == `[0..eff_b)` == `token_to_seq`.
+pub(super) struct MtpCtrlPtrs {
+    pub(super) d_pos: DeviceMutPtr,
+    pub(super) d_slot: DeviceMutPtr,
+    pub(super) d_seq_lens: DeviceMutPtr,
+    pub(super) d_q_start: DeviceMutPtr,
+    pub(super) d_next_tok: DeviceMutPtr,
+    pub(super) d_accept: DeviceMutPtr,
+}
+
+impl Mistral5Rank {
+    pub(super) fn mtp_ctrl_ptrs(&self, eff_b: usize) -> Result<MtpCtrlPtrs> {
+        let stride = ((eff_b.max(1) + 1) * 4).next_multiple_of(256);
+        ensure!(
+            stride * 6 <= self.scratch.d_streams.len(),
+            "d_streams too small for MTP ctrl"
+        );
+        let at = |i: usize| DeviceMutPtr::from_buf_offset(&self.scratch.d_streams, i * stride);
+        Ok(MtpCtrlPtrs {
+            d_pos: at(0),
+            d_slot: at(1),
+            d_seq_lens: at(2),
+            d_q_start: at(3),
+            d_next_tok: at(4),
+            d_accept: at(5),
+        })
     }
 }

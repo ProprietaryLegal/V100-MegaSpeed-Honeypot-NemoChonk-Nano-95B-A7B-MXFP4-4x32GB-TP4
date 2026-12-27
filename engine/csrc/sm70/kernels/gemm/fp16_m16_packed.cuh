@@ -21,7 +21,7 @@ static __device__ __forceinline__ float m8_clamped_relu2(float x, float lim) {
   return r * r;
 }
 
-template <int Warps, int Tile, bool kSplitOut, bool kExtraEpi>
+template <int Warps, int Tile, bool kSplitOut, bool kExtraEpi, bool kNc>
 __global__ __launch_bounds__(Warps * 32,
                              (Warps == 16) ? 1 : ((Warps == 4) ? 4 : 2))
 void fp16_m16_packed_kernel(void* __restrict__ output_raw,
@@ -102,8 +102,8 @@ void fp16_m16_packed_kernel(void* __restrict__ output_raw,
   float acc1[8] = {};
 
   if (count > 0) {
-    uint4 w0 = __ldcs(reinterpret_cast<const uint4*>(w_ptr));
-    uint4 w1 = __ldcs(reinterpret_cast<const uint4*>(w_ptr + 8));
+    uint4 w0 = load_packed_weight<kNc>(w_ptr);
+    uint4 w1 = load_packed_weight<kNc>(w_ptr + 8);
     if (has_g1) {
 #pragma unroll 1
       for (int i = 0; i < count; ++i) {
@@ -113,8 +113,8 @@ void fp16_m16_packed_kernel(void* __restrict__ output_raw,
         uint4 nw1 = make_uint4(0u, 0u, 0u, 0u);
         if (i + 1 < count) {
           w_ptr += w_step;
-          nw0 = __ldcs(reinterpret_cast<const uint4*>(w_ptr));
-          nw1 = __ldcs(reinterpret_cast<const uint4*>(w_ptr + 8));
+          nw0 = load_packed_weight<kNc>(w_ptr);
+          nw1 = load_packed_weight<kNc>(w_ptr + 8);
         }
         const uint4 a0_lo = (p0 != nullptr)
                                 ? __ldg(reinterpret_cast<const uint4*>(p0))
@@ -150,8 +150,8 @@ void fp16_m16_packed_kernel(void* __restrict__ output_raw,
         uint4 nw1 = make_uint4(0u, 0u, 0u, 0u);
         if (i + 1 < count) {
           w_ptr += w_step;
-          nw0 = __ldcs(reinterpret_cast<const uint4*>(w_ptr));
-          nw1 = __ldcs(reinterpret_cast<const uint4*>(w_ptr + 8));
+          nw0 = load_packed_weight<kNc>(w_ptr);
+          nw1 = load_packed_weight<kNc>(w_ptr + 8);
         }
         const uint4 a0_lo = (p0 != nullptr)
                                 ? __ldg(reinterpret_cast<const uint4*>(p0))
@@ -249,11 +249,11 @@ inline OnecatStatus launch_fp16_m16_packed(
     void* c, const half* ah, const half* a1h, const half* wh, int m, int n,
     int k, int k0, int k1, int tile, int warps, int a_row_stride,
     int a1_row_stride, float alpha, float beta, float clamp_limit, int out_fp32,
-    bool extra, cudaStream_t cu_stream) {
+    bool extra, bool nc, cudaStream_t cu_stream) {
   onecat::sm70::fp8_detail::SplitOutPod dummy{};
   const unsigned int gy = static_cast<unsigned int>((m + 15) / 16);
 #define LAUNCH_M16(W, T, E)                                                    \
-  fp16_m16_packed_kernel<W, T, false, E>                                       \
+  fp16_m16_packed_kernel<W, T, false, (E) & 1, ((E) & 2) != 0>                 \
       <<<dim3(static_cast<unsigned int>(n / T), gy), W * 32, 0, cu_stream>>>(  \
           c, dummy, ah, a1h, wh, m, n, k, k0, k1, a_row_stride, a1_row_stride, \
           alpha, beta, clamp_limit, out_fp32)
@@ -267,7 +267,12 @@ inline OnecatStatus launch_fp16_m16_packed(
     else if (tile == 32 && warps == 8) { LAUNCH_M16(8, 32, E); }               \
     else { LAUNCH_M16(16, 32, E); }                                            \
   } while (0)
-  if (!extra) { DISPATCH_M16(false); } else { DISPATCH_M16(true); }
+  switch ((extra ? 1 : 0) | (nc ? 2 : 0)) {
+    case 0: DISPATCH_M16(0); break;
+    case 1: DISPATCH_M16(1); break;
+    case 2: DISPATCH_M16(2); break;
+    default: DISPATCH_M16(3); break;
+  }
 #undef DISPATCH_M16
 #undef LAUNCH_M16
   return onecat::sm70::check_kernel_launch("fp16_m16_packed_kernel");
@@ -277,10 +282,10 @@ inline OnecatStatus launch_fp16_m16_packed_split(
     onecat::sm70::fp8_detail::SplitOutPod pod, const half* ah, const half* a1h,
     const half* wh, int m, int total_n, int k, int k0, int tile, int warps,
     int a_row_stride, int a1_row_stride, float alpha, float clamp_limit,
-    int out_fp32, bool extra, cudaStream_t cu_stream) {
+    int out_fp32, bool extra, bool nc, cudaStream_t cu_stream) {
   const unsigned int gy = static_cast<unsigned int>((m + 15) / 16);
 #define LAUNCH_M16_S(W, T, E)                                                  \
-  fp16_m16_packed_kernel<W, T, true, E>                                        \
+  fp16_m16_packed_kernel<W, T, true, (E) & 1, ((E) & 2) != 0>                  \
       <<<dim3(static_cast<unsigned int>(total_n / T), gy), W * 32, 0,          \
          cu_stream>>>(nullptr, pod, ah, a1h, wh, m, total_n, k, k0, 0,         \
                       a_row_stride, a1_row_stride, alpha, 0.0f, clamp_limit,   \
@@ -294,7 +299,12 @@ inline OnecatStatus launch_fp16_m16_packed_split(
     else if (tile == 32 && warps == 8) { LAUNCH_M16_S(8, 32, E); }             \
     else { LAUNCH_M16_S(16, 32, E); }                                          \
   } while (0)
-  if (!extra) { DISPATCH_M16_S(false); } else { DISPATCH_M16_S(true); }
+  switch ((extra ? 1 : 0) | (nc ? 2 : 0)) {
+    case 0: DISPATCH_M16_S(0); break;
+    case 1: DISPATCH_M16_S(1); break;
+    case 2: DISPATCH_M16_S(2); break;
+    default: DISPATCH_M16_S(3); break;
+  }
 #undef DISPATCH_M16_S
 #undef LAUNCH_M16_S
   return onecat::sm70::check_kernel_launch("fp16_m16_packed_split_kernel");

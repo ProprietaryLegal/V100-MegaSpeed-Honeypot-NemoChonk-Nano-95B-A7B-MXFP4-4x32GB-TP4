@@ -105,6 +105,35 @@ fn a_short_chunk_above_the_resolved_chunk_fails_the_plan() {
 }
 
 #[test]
+fn more_decode_rounds_a_chunk_need_one_pipeline_stage() {
+    let resolve = |pp_size, rounds| {
+        SM70ExecutionPlan::resolve_with_scheduler_config(
+            &EngineConfig {
+                pp_size,
+                ..config()
+            },
+            &two_16gb_v100s(),
+            &qwen35_dense_cfg(),
+            false,
+            SchedulerPolicyConfig {
+                decode_rounds_per_chunk: std::num::NonZeroU32::new(rounds).unwrap(),
+                ..SchedulerPolicyConfig::default()
+            },
+        )
+    };
+    assert_eq!(
+        resolve(1, 8)
+            .unwrap()
+            .scheduler
+            .decode_rounds_per_chunk
+            .get(),
+        8
+    );
+    let err = resolve(2, 8).unwrap_err().to_string();
+    assert!(err.contains("--decode-rounds-per-chunk"), "{err}");
+}
+
+#[test]
 fn without_the_setting_the_plan_names_none() {
     let plan = resolve(None).unwrap();
     assert_eq!(plan.scheduler.short_prompt_chunking, None);

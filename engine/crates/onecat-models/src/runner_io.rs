@@ -107,6 +107,16 @@ pub struct DraftTopKDist {
     pub top_k: usize,
 }
 
+/// How a sampled round ended that the cards were asked to draw themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardRound {
+    /// The cards drew every token. Both are empty on ranks that do not report.
+    Drawn { drafts: Vec<i32>, verify: Vec<i32> },
+    /// They could not settle every row. The exact scores of all rows and the laws of the drafts are ready for the
+    /// host's sampler, on every rank.
+    ForHost { drafts: Vec<i32> },
+}
+
 /// Host-side descriptor for one MTP k-step speculative draft + target verify round.
 #[derive(Debug, Clone)]
 pub struct MtpRoundInput {

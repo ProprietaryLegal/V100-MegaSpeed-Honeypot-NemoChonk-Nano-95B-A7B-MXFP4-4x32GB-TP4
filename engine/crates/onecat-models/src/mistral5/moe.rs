@@ -7,13 +7,11 @@ use std::ptr;
 
 use anyhow::{Result, bail, ensure};
 use onecat_ops::comm as ops_comm;
-use onecat_ops::moe as ops_moe;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatCommMoeRouteSumRmsNormDesc, OnecatCommRmsNormDesc,
-    OnecatDtype, OnecatMoeMxfp4LatentDesc, OnecatMoeSigmoidTopkDesc, OnecatSliceCopyDesc,
-    OnecatStream, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatCommRmsNormDesc, OnecatDtype,
+    OnecatMoeSigmoidTopkDesc, OnecatSliceCopyDesc, OnecatStream, Session,
 };
 
 use crate::LinearWeight;
@@ -22,55 +20,431 @@ use crate::blocks::require_comm;
 use super::layers::{all_reduce_fp16, gemm_fp16, gemm_fp16_beta, rms_norm_fp16};
 use super::m8_pack::{
     M8_PACKED_MAX_TOKENS, forward_m8_packed, forward_m8_packed_beta_strided,
-    forward_m8_packed_dual_a, forward_m8_packed_fp32, forward_m8_packed_relu2,
-    forward_m8_packed_split_dual_a_relu2, forward_m8_packed_split_fp32_mask,
+    forward_m8_packed_fp32, forward_m8_packed_relu2, forward_m8_packed_split_dual_a_relu2,
+    forward_m8_packed_split_fp32_mask,
 };
-use super::types::{Mistral5ExecView, Mistral5LatentMoEWeights, even_rows};
+use super::row_beside::RowBeside;
+use super::types::{
+    Mistral5ExecView, Mistral5FfnWeights, Mistral5LatentMoEWeights, RowFfnWeights, even_rows,
+};
 
-/// Bytes for `d_moe_normed`: holds either `[max_tokens, latent]` FP16 or up to `64` tokens of
-/// deferred FP32 routed-expert partials (`64 * top_k * latent * 4`) for 1-stage NVLink route-sum AR.
-#[inline]
-pub(super) fn moe_normed_scratch_bytes(max_tokens: usize, top_k: usize, latent: usize) -> usize {
-    let fp16_bytes = max_tokens.saturating_mul(latent).saturating_mul(2);
-    let route_sum_f32_bytes = 64usize
-        .saturating_mul(top_k)
-        .saturating_mul(latent)
-        .saturating_mul(4);
-    fp16_bytes.max(route_sum_f32_bytes)
+pub(super) use super::routed::{
+    can_fuse_route_sum_ar, can_fuse_router_plan, moe_normed_scratch_bytes,
+};
+
+/// `ONECAT_M5_OWN_COLS=1`: the latent sum of a prompt chunk is sent to each rank as its own quarter of the
+/// columns, straight into the input of its up-projection, instead of whole and then cut. Read once.
+fn own_cols_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("ONECAT_M5_OWN_COLS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("ONECAT_M5_OWN_COLS=1: prompt latents are exchanged by column quarters");
+        }
+        on
+    })
 }
 
-/// Returns `true` when SM70 LatentMoE can fuse Sigmoid+Bias Top-K + route planning (`M <= 64`).
-#[inline]
-pub(super) fn can_fuse_router_plan(num_tokens: i32, num_experts: i32, top_k: i32) -> bool {
-    num_tokens > 0
-        && num_tokens <= 64
-        && num_tokens.saturating_mul(top_k) <= 640
-        && num_experts <= 512
-        && top_k > 0
-        && top_k <= 16
+/// `ONECAT_M5_SPLIT_ROWS=1`: each of four ranks computes the router scores, the choice of experts and the latent input for a
+/// quarter of the ROWS of a prompt chunk and sends them to the others, instead of all four computing every row. Read once.
+fn split_rows_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("ONECAT_M5_SPLIT_ROWS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "ONECAT_M5_SPLIT_ROWS=1: prompt rows are routed and projected down in quarters"
+            );
+        }
+        on
+    })
 }
 
-/// Returns `true` when LatentMoE W2 can defer FP32 partials into `d_moe_normed` for fused
-/// 1-stage NVLink route-sum + AllReduce + latent RMSNorm (`M <= 64`, `top_k <= 32`).
-#[inline]
-pub(super) fn can_fuse_route_sum_ar(
-    fuse_routed_ar: bool,
-    num_tokens: i32,
-    top_k: i32,
-    moe_latent_dim: i32,
-    d_moe_normed_len: usize,
-) -> bool {
-    if !fuse_routed_ar || num_tokens <= 0 || num_tokens > 64 || top_k <= 0 || top_k > 32 {
-        return false;
-    }
-    let down_f32_bytes = (num_tokens as usize)
-        .saturating_mul(top_k as usize)
-        .saturating_mul(moe_latent_dim.max(0) as usize)
-        .saturating_mul(4);
-    down_f32_bytes <= d_moe_normed_len
+/// `ONECAT_M5_ROW_FFN=1`: as `ONECAT_M5_SPLIT_ROWS`, and each rank also runs the shared expert and the up-projection on its own rows
+/// with whole matrices. Then the exchange before the experts gathers nothing and the one after them reduces nothing. Read once.
+pub(super) fn row_ffn_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("ONECAT_M5_ROW_FFN").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("ONECAT_M5_ROW_FFN=1: experts of a prompt chunk are entered and left by row quarters");
+        }
+        on
+    })
+}
+
+/// `ONECAT_M5_ROW_MIX=1` (needs `ONECAT_M5_ROW_FFN=1`): the output projections of the mixers and the dense layers of a prompt chunk run
+/// on this rank's own rows with whole matrices too, so the residual streams are written without any sum over the ranks. Read once.
+pub(super) fn row_mix_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = row_ffn_enabled() && std::env::var_os("ONECAT_M5_ROW_MIX").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("ONECAT_M5_ROW_MIX=1: mixers and dense layers of a prompt chunk are left by row quarters");
+        }
+        on
+    })
+}
+
+/// First row and number of rows of `rank` when `num_tokens` rows are dealt out in equal shares; the last share may be shorter.
+pub(super) fn own_rows(num_tokens: i32, tp: usize, rank: usize) -> (i32, i32, i32) {
+    let share = even_rows(num_tokens, tp) / tp as i32;
+    let first = share * rank as i32;
+    (first, (num_tokens - first).clamp(0, share), share)
+}
+
+/// Fewest rows for which the split is taken: below, the exchange costs more than the multiply saves.
+const SPLIT_ROWS_MIN: i32 = 256;
+/// Most rows a chunk may have for it: the exchanges of whole rows stage them in 16 MiB (attention heads fit up to 10,920 rows).
+const SPLIT_ROWS_MAX: i32 = 8192;
+
+/// Whether a chunk of `num_tokens` rows may be dealt out by rows. Every rank must answer alike, or their exchanges differ: so
+/// only the row count and process-wide switches count here. The recorder keeps whole outputs, so nothing is dealt out with it.
+pub(super) fn deals_rows(num_tokens: i32) -> bool {
+    (SPLIT_ROWS_MIN..=SPLIT_ROWS_MAX).contains(&num_tokens) && !super::record::Recorder::enabled()
 }
 
 impl Mistral5ExecView<'_> {
+    /// Router scores, expert choice and latent input of a prompt chunk, a quarter of the rows on each rank, then gathered.
+    /// The gather writes whole shares, so the buffers must hold `even_rows(num_tokens)` rows; the caller checks that.
+    fn route_and_down_by_rows(
+        &self,
+        sess: &Session,
+        comm: &Comm,
+        (moe, down): (&Mistral5LatentMoEWeights, DevicePtr),
+        input: DevicePtr,
+        r_desc: &mut OnecatMoeSigmoidTopkDesc,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (sh, sc) = (self.shared, self.scratch);
+        let (h, k, lat) = (sh.ctx.hidden_size, sh.top_k as usize, sh.moe_latent_dim);
+        let (first, own, share) = own_rows(r_desc.num_tokens, sh.ctx.tp_size, sh.ctx.rank);
+        let first = first as usize;
+        let ids = DeviceMutPtr::from_buf(&sc.d_topk_ids).byte_add(first * k * 4);
+        let weights = DeviceMutPtr::from_buf(&sc.d_topk_weights).byte_add(first * k * 4);
+        let latent = DeviceMutPtr::from_buf(&sc.d_latent_full).byte_add(first * lat as usize * 2);
+        if own > 0 {
+            let rows = input.byte_add(first * h as usize * 2);
+            let logits = DeviceMutPtr::from_buf(&sc.d_router_logits);
+            gemm_fp16(
+                sess,
+                rows,
+                moe.gate_weight,
+                logits,
+                own,
+                sh.num_experts,
+                h,
+                true,
+                stream,
+            )?;
+            r_desc.num_tokens = own;
+            r_desc.logits_fp32 = logits.as_const().as_typed_ptr::<f32>();
+            r_desc.out_topk_ids = ids.as_typed_mut_ptr::<i32>();
+            r_desc.out_topk_weights = weights.as_typed_mut_ptr::<f32>();
+            ops_norm::moe_sigmoid_bias_topk_fp32(r_desc, stream)?;
+            gemm_fp16(sess, rows, down, latent, own, lat, h, false, stream)?;
+        }
+        ops_comm::prefill_gather_routes_direct(
+            comm,
+            DeviceMutPtr::from_buf(&sc.d_latent_full),
+            DeviceMutPtr::from_buf(&sc.d_topk_ids),
+            DeviceMutPtr::from_buf(&sc.d_topk_weights),
+            share,
+            lat,
+            sh.top_k,
+            stream,
+        )
+    }
+
+    /// Output projection of a mixer by rows: `heads` holds this rank's `cols` columns of every row; its own rows get all columns
+    /// from the other ranks and are multiplied with the whole matrix. `out_buf` then has the complete result in the own rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project_out_by_rows(
+        &self,
+        sess: &Session,
+        comm: &Comm,
+        heads: DevicePtr,
+        cols: i32,
+        whole: &DeviceBuffer,
+        out_buf: DeviceMutPtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (sh, sc) = (self.shared, self.scratch);
+        let (h, tp) = (sh.ctx.hidden_size, sh.ctx.tp_size);
+        let (first, own, share) = own_rows(num_tokens, tp, sh.ctx.rank);
+        let all_cols = cols * tp as i32;
+        ensure!(
+            share as usize * all_cols as usize * 2 <= sc.d_conv_scratch.len(),
+            "row output projection: {share} rows of {all_cols} columns do not fit the scratch"
+        );
+        let mine = DeviceMutPtr::from_buf(&sc.d_conv_scratch);
+        ops_comm::prefill_rows_to_cols_direct(comm, heads, mine, share, cols, stream)?;
+        if own <= 0 {
+            return Ok(());
+        }
+        let out = out_buf.byte_add(first as usize * h as usize * 2);
+        gemm_fp16(
+            sess,
+            mine.as_const(),
+            DevicePtr::from_buf(whole),
+            out,
+            own,
+            h,
+            all_cols,
+            false,
+            stream,
+        )
+    }
+
+    /// Dense feed-forward layer of a prompt chunk on this rank's own rows with whole matrices (`d_norm1` to `d_update`).
+    pub(super) fn forward_dense_rows(
+        &self,
+        sess: &Session,
+        (w1, w2): &(DeviceBuffer, DeviceBuffer),
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (sh, sc) = (self.shared, self.scratch);
+        let (h, tp) = (sh.ctx.hidden_size, sh.ctx.tp_size);
+        let (first, own, _) = own_rows(num_tokens, tp, sh.ctx.rank);
+        if own <= 0 {
+            return Ok(());
+        }
+        let at = first as usize * h as usize * 2;
+        let wide = sh.dense_inter_local * tp as i32;
+        let inter = DeviceMutPtr::from_buf(&sc.d_ffn_inter);
+        let input = DevicePtr::from_buf(&sc.d_norm1).byte_add(at);
+        gemm_fp16(
+            sess,
+            input,
+            DevicePtr::from_buf(w1),
+            inter,
+            own,
+            wide,
+            h,
+            false,
+            stream,
+        )?;
+        let n = (own as i64) * (wide as i64);
+        ops_norm::clamped_relu2_fp16(inter.as_const(), inter, n, sh.moe_clamp_limit, stream)?;
+        let out = DeviceMutPtr::from_buf(&sc.d_update).byte_add(at);
+        gemm_fp16(
+            sess,
+            inter.as_const(),
+            DevicePtr::from_buf(w2),
+            out,
+            own,
+            h,
+            wide,
+            false,
+            stream,
+        )
+    }
+
+    /// The whole matrices of `moe` when a prompt chunk of `num_tokens` rows takes [`Self::forward_moe_rows`].
+    pub(super) fn moe_by_rows<'w>(
+        &self,
+        ffn: &'w Mistral5FfnWeights,
+        num_tokens: i32,
+    ) -> Option<(&'w Mistral5LatentMoEWeights, &'w RowFfnWeights, DevicePtr)> {
+        let Mistral5FfnWeights::LatentMoE(moe) = ffn else {
+            return None;
+        };
+        if self.shared.ctx.tp_size != 4 || !deals_rows(num_tokens) {
+            return None;
+        }
+        let down = moe
+            .down_rep_cache
+            .get()
+            .map(|c| DevicePtr::from_buf(&c.rep))?;
+        Some((moe.as_ref(), moe.row_ffn.get()?, down))
+    }
+
+    /// Experts of a prompt chunk by rows: every rank routes, projects down, runs the shared expert and projects up for its own
+    /// quarter of the rows; only latents, choices and the routed experts' partial sums cross the links. `ffn_in` and `shortcut_in`
+    /// are read, and `out_buf` is written, in this rank's own rows only; what is written there is the complete sum.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_moe_rows(
+        &self,
+        sess: &Session,
+        comm: &Comm,
+        (moe, whole, down): (&Mistral5LatentMoEWeights, &RowFfnWeights, DevicePtr),
+        ffn_in: DevicePtr,
+        shortcut_in: DevicePtr,
+        out_buf: DeviceMutPtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let sc = self.scratch;
+        self.route_rows(sess, comm, (moe, down), shortcut_in, num_tokens, stream)?;
+        self.launch_routed(
+            moe,
+            DevicePtr::from_buf(&sc.d_latent_full),
+            num_tokens,
+            false,
+            false,
+            &sc.d_workspace,
+            stream,
+        )?;
+        self.sum_routed_rows(comm, moe, num_tokens, stream)?;
+        self.shared_rows(sess, whole, ffn_in, out_buf, num_tokens, stream)?;
+        self.routed_up_rows(sess, whole, out_buf, num_tokens, stream)
+    }
+
+    /// The mixer of a block, the residual step behind it (`mixer_and_read`) and its experts by rows, with the routed experts beside
+    /// all that needs the mixer's result. The same launches as one behind the other, so the same bytes.
+    pub(super) fn forward_beside_rows(
+        &self,
+        sess: &Session,
+        comm: &Comm,
+        beside: &RowBeside,
+        (moe, whole, down): (&Mistral5LatentMoEWeights, &RowFfnWeights, DevicePtr),
+        mixer_and_read: impl FnOnce(OnecatStream) -> Result<()>,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let sc = self.scratch;
+        let shortcut_in = DevicePtr::from_buf(&sc.d_norm2);
+        let out_buf = DeviceMutPtr::from_buf(&sc.d_update);
+        self.route_rows(sess, comm, (moe, down), shortcut_in, num_tokens, stream)?;
+        let experts = || {
+            let latent = DevicePtr::from_buf(&sc.d_latent_full);
+            let room = &beside.workspace;
+            self.launch_routed(moe, latent, num_tokens, false, false, room, stream)
+        };
+        let mixer = |side| {
+            mixer_and_read(side)?;
+            let ffn_in = DevicePtr::from_buf(&sc.d_norm1);
+            self.shared_rows(sess, whole, ffn_in, out_buf, num_tokens, side)
+        };
+        beside.run(stream, experts, mixer)?;
+        self.sum_routed_rows(comm, moe, num_tokens, stream)?;
+        self.routed_up_rows(sess, whole, out_buf, num_tokens, stream)
+    }
+
+    /// Router and latent input of a prompt chunk by rows, gathered: `d_latent_full`, `d_topk_ids`, `d_topk_weights`.
+    fn route_rows(
+        &self,
+        sess: &Session,
+        comm: &Comm,
+        weights: (&Mistral5LatentMoEWeights, DevicePtr),
+        shortcut_in: DevicePtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let sh = self.shared;
+        let mut r_desc = OnecatMoeSigmoidTopkDesc {
+            router_biases: weights.0.router_biases.as_typed_ptr::<f32>(),
+            num_tokens,
+            hidden_size: sh.ctx.hidden_size,
+            num_experts: sh.num_experts,
+            top_k: sh.top_k,
+            routed_scale: sh.moe_routed_scale,
+            bias_on_logits: false,
+            ..Default::default()
+        };
+        self.route_and_down_by_rows(sess, comm, weights, shortcut_in, &mut r_desc, stream)
+    }
+
+    /// The ranks' partial sums of the routed experts become this rank's own rows of the normalized latent output (`d_moe_out`).
+    fn sum_routed_rows(
+        &self,
+        comm: &Comm,
+        moe: &Mistral5LatentMoEWeights,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let sh = self.shared;
+        let sum = OnecatCommRmsNormDesc {
+            hidden_inout: self.scratch.d_moe_out.as_mut_ptr(),
+            residual_inout: ptr::null_mut(),
+            norm_weight: moe.routed_norm.as_ptr(),
+            k16_output: ptr::null_mut(),
+            num_tokens: even_rows(num_tokens, sh.ctx.tp_size),
+            hidden_size: sh.moe_latent_dim,
+            eps: sh.ctx.rms_eps,
+            gemma_style: false,
+            recv_only: false,
+        };
+        ops_comm::prefill_own_rows_norm_direct(comm, &sum, stream)
+    }
+
+    /// The shared expert on this rank's own rows, whole matrices; `out_buf` holds its output alone.
+    fn shared_rows(
+        &self,
+        sess: &Session,
+        whole: &RowFfnWeights,
+        ffn_in: DevicePtr,
+        out_buf: DeviceMutPtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let sh = self.shared;
+        let (h, tp) = (sh.ctx.hidden_size, sh.ctx.tp_size);
+        let (first, own, _) = own_rows(num_tokens, tp, sh.ctx.rank);
+        if own <= 0 {
+            return Ok(());
+        }
+        let at = first as usize * h as usize * 2;
+        let inter_full = sh.shared_inter_local * tp as i32;
+        let inter = DeviceMutPtr::from_buf(&self.scratch.d_ffn_inter);
+        gemm_fp16(
+            sess,
+            ffn_in.byte_add(at),
+            DevicePtr::from_buf(&whole.w1),
+            inter,
+            own,
+            inter_full,
+            h,
+            false,
+            stream,
+        )?;
+        let n = (own as i64) * (inter_full as i64);
+        ops_norm::clamped_relu2_fp16(inter.as_const(), inter, n, sh.moe_clamp_limit, stream)?;
+        gemm_fp16(
+            sess,
+            inter.as_const(),
+            DevicePtr::from_buf(&whole.w2),
+            out_buf.byte_add(at),
+            own,
+            h,
+            inter_full,
+            false,
+            stream,
+        )
+    }
+
+    /// Adds the up-projected latent output of this rank's own rows to what [`Self::shared_rows`] left in `out_buf`.
+    fn routed_up_rows(
+        &self,
+        sess: &Session,
+        whole: &RowFfnWeights,
+        out_buf: DeviceMutPtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let sh = self.shared;
+        let (h, lat) = (sh.ctx.hidden_size, sh.moe_latent_dim);
+        let (first, own, _) = own_rows(num_tokens, sh.ctx.tp_size, sh.ctx.rank);
+        if own <= 0 {
+            return Ok(());
+        }
+        let latent = DevicePtr::from_buf(&self.scratch.d_moe_out);
+        gemm_fp16_beta(
+            sess,
+            latent.byte_add(first as usize * lat as usize * 2),
+            DevicePtr::from_buf(&whole.up),
+            out_buf.byte_add(first as usize * h as usize * 2),
+            own,
+            h,
+            lat,
+            1.0,
+            false,
+            stream,
+        )
+    }
+
     /// Executes one Shortcut LatentMoE layer (512E MXFP4/NVFP4 routed experts + Clamped-ReLU2
     /// shared expert + single-AllReduce fused epilogue). Shared by trunk blocks and MTP3.
     /// When `defer_output_ar` is `true`, leaves the rank-local partial sum in `out_buf` so the
@@ -167,6 +541,25 @@ impl Mistral5ExecView<'_> {
                 r_desc.logits_fp32 = DevicePtr::from_buf(&sc.d_router_logits).as_typed_ptr::<f32>();
                 ops_norm::moe_sigmoid_bias_topk_fp32(&r_desc, stream)?;
             }
+            DevicePtr::from_buf(&sc.d_latent_full)
+        } else if tp == 4
+            && deals_rows(num_tokens)
+            && split_rows_enabled()
+            && let Some(rep) = rep_cache.map(|c| &c.rep)
+            && let Some(c) = comm
+            && even_rows(num_tokens, tp) as usize * sh.moe_latent_dim as usize * 2
+                <= sc.d_latent_full.len()
+            && even_rows(num_tokens, tp) as usize * sh.top_k as usize * 4
+                <= sc.d_topk_ids.len().min(sc.d_topk_weights.len())
+        {
+            self.route_and_down_by_rows(
+                sess,
+                c,
+                (moe, DevicePtr::from_buf(rep)),
+                shortcut_in,
+                &mut r_desc,
+                stream,
+            )?;
             DevicePtr::from_buf(&sc.d_latent_full)
         } else {
             if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
@@ -308,69 +701,19 @@ impl Mistral5ExecView<'_> {
             sh.moe_latent_dim,
             sc.d_moe_normed.len(),
         );
-        let moe_desc = OnecatMoeMxfp4LatentDesc {
-            hidden_states: latent_in.as_ptr(),
-            w1_qcodes: moe.w1_qcodes.as_ptr(),
-            w1_qscales: moe.w1_qscales.as_ptr(),
-            w1_gscales: moe.w1_gscales.as_typed_ptr::<f32>(),
-            w2_qcodes: moe.w2_qcodes.as_ptr(),
-            w2_qscales: moe.w2_qscales.as_ptr(),
-            w2_gscales: moe.w2_gscales.as_typed_ptr::<f32>(),
-            expert_ids: DevicePtr::from_buf(&sc.d_topk_ids).as_typed_ptr::<i32>(),
-            expert_weights: DevicePtr::from_buf(&sc.d_topk_weights).as_typed_ptr::<f32>(),
-            output: if fuse_route_sum_ar {
-                sc.d_moe_normed.as_mut_ptr()
-            } else {
-                sc.d_moe_out.as_mut_ptr()
-            },
-            workspace: ws_raw,
-            workspace_bytes: ws_b,
+        self.launch_routed(
+            moe,
+            latent_in,
             num_tokens,
-            num_experts: sh.num_experts,
-            top_k: sh.top_k,
-            hidden_size: sh.moe_latent_dim,
-            intermediate_size: sh.moe_inter_local,
-            clamp_limit: sh.moe_clamp_limit,
-            scale_mode: moe.scale_mode,
-            out_fp32: false,
-            defer_route_sum: fuse_route_sum_ar,
-            router_logits_fp32: if router_fused_in_moe {
-                DevicePtr::from_buf(&sc.d_router_logits).as_typed_ptr::<f32>()
-            } else {
-                ptr::null()
-            },
-            router_biases: if router_fused_in_moe {
-                moe.router_biases.as_typed_ptr::<f32>()
-            } else {
-                ptr::null()
-            },
-            out_expert_ids: if router_fused_in_moe {
-                DeviceMutPtr::from_buf(&sc.d_topk_ids).as_typed_mut_ptr::<i32>()
-            } else {
-                ptr::null_mut()
-            },
-            out_expert_weights: if router_fused_in_moe {
-                DeviceMutPtr::from_buf(&sc.d_topk_weights).as_typed_mut_ptr::<f32>()
-            } else {
-                ptr::null_mut()
-            },
-            routed_scale: sh.moe_routed_scale,
-        };
-        ops_moe::moe_mxfp4_qpn_latent_forward(&moe_desc, stream)?;
+            router_fused_in_moe,
+            fuse_route_sum_ar,
+            &sc.d_workspace,
+            stream,
+        )?;
+        // Prompt exchange can leave just this rank's columns in d_latent_local.
+        let mut own_cols_ready = false;
         let moe_normed_buf = if fuse_route_sum_ar && let Some(c) = comm {
-            let desc = OnecatCommMoeRouteSumRmsNormDesc {
-                down_f32: DevicePtr::from_buf(&sc.d_moe_normed).as_typed_ptr::<f32>(),
-                expert_ids: DevicePtr::from_buf(&sc.d_topk_ids).as_typed_ptr::<i32>(),
-                expert_weights: DevicePtr::from_buf(&sc.d_topk_weights).as_typed_ptr::<f32>(),
-                norm_weight: moe.routed_norm.as_ptr(),
-                output: sc.d_moe_out.as_mut_ptr(),
-                num_tokens,
-                num_experts: sh.num_experts,
-                top_k: sh.top_k,
-                hidden_size: sh.moe_latent_dim,
-                eps: sh.ctx.rms_eps,
-            };
-            ops_comm::push_1stage_moe_route_sum_rms_norm_fp16(c, &desc, stream)?;
+            self.push_routes(c, moe, num_tokens, stream)?;
             &sc.d_moe_out
         } else if fuse_routed_ar && let Some(c) = comm {
             let desc = OnecatCommRmsNormDesc {
@@ -406,7 +749,24 @@ impl Mistral5ExecView<'_> {
                 gemma_style: false,
                 recv_only: false,
             };
-            ops_comm::prefill_push_rs_rms_norm_ag_fp16(c, &desc, stream)?;
+            let local_bytes = desc.num_tokens as usize * sh.moe_latent_local as usize * 2;
+            if own_cols_enabled()
+                && tp == 4
+                && sh.moe_latent_local * 4 == sh.moe_latent_dim
+                && (sh.moe_latent_dim & 31) == 0
+                && local_bytes <= sc.d_latent_local.len()
+            {
+                ops_comm::prefill_push_rs_rms_norm_own_cols_fp16(
+                    c,
+                    &desc,
+                    DeviceMutPtr::from_buf(&sc.d_latent_local),
+                    sh.moe_latent_local,
+                    stream,
+                )?;
+                own_cols_ready = true;
+            } else {
+                ops_comm::prefill_push_rs_rms_norm_ag_fp16(c, &desc, stream)?;
+            }
             &sc.d_moe_out
         } else {
             all_reduce_fp16(
@@ -468,26 +828,7 @@ impl Mistral5ExecView<'_> {
         if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(ref m8) = moe.shared_up_m8
         {
-            let up_ptr = if tp == 1 {
-                DevicePtr::from_buf(moe_normed_buf)
-            } else {
-                DevicePtr::from_buf_offset(
-                    moe_normed_buf,
-                    sh.ctx.rank * (sh.moe_latent_local as usize) * 2,
-                )
-            };
-            let a1_stride = if tp == 1 { 0 } else { sh.moe_latent_dim };
-            forward_m8_packed_dual_a(
-                m8,
-                DevicePtr::from_buf(&sc.d_ffn_inter),
-                sh.shared_inter_local,
-                up_ptr,
-                sh.moe_latent_local,
-                a1_stride,
-                out_buf,
-                num_tokens,
-                stream,
-            )?;
+            self.packed_moe_output(m8, moe_normed_buf, out_buf, num_tokens, stream)?;
         } else {
             if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
                 && let Some(ref m8) = moe.shared_w2_m8
@@ -527,7 +868,9 @@ impl Mistral5ExecView<'_> {
                     m8, up_ptr, out_buf, num_tokens, 1.0, a_stride, stream,
                 )?;
             } else {
-                let up_in = if tp == 1 {
+                let up_in = if own_cols_ready {
+                    DevicePtr::from_buf(&sc.d_latent_local)
+                } else if tp == 1 {
                     DevicePtr::from_buf(moe_normed_buf)
                 } else if num_tokens_u == 1 {
                     DevicePtr::from_buf_offset(
@@ -583,5 +926,24 @@ impl Mistral5ExecView<'_> {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod split_rows_tests {
+    use super::own_rows;
+
+    #[test]
+    fn four_ranks_cover_every_row_once() {
+        for rows in 256..=4096 {
+            let mut next = 0;
+            for rank in 0..4 {
+                let (first, own, share) = own_rows(rows, 4, rank);
+                assert_eq!(first.min(rows), next, "{rows} rows, rank {rank}");
+                assert!(own <= share && share * 4 < rows + 4);
+                next += own;
+            }
+            assert_eq!(next, rows);
+        }
     }
 }

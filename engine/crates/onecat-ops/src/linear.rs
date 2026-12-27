@@ -6,11 +6,11 @@ use std::ffi::c_void;
 
 use anyhow::{Result, bail};
 use onecat_sys::ffi::{
-    OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
-    OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc,
-    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
-    OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc,
-    OnecatNvfp4Qpn2Split4Desc, OnecatStream,
+    OnecatDensePackedSpec, OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatGemmFp8Desc,
+    OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
+    OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc,
+    OnecatGemmWna16Desc, OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc,
+    OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -44,6 +44,16 @@ pub struct Wna16RepackArgs {
 #[inline]
 pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp16(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// SM70 router for full prompt chunks with FP32 output.
+pub fn gemm_fp16_prompt_router(
+    sess: &Session,
+    desc: &OnecatGemmFp16Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_prompt_router(sess.raw(), desc, stream) })?;
     Ok(())
 }
 
@@ -544,9 +554,95 @@ pub fn fp16_pack_m8_concat(
     Ok(())
 }
 
+/// Rounds an `[n, k]` FP16 matrix in place to MXFP8 (E4M3, one power-of-two FP32 scale for 32 inputs of a row).
+/// `codes` (or null) receives the codes; `bad` counts weights whose scale or value the format does not allow.
+#[allow(clippy::too_many_arguments)]
+pub fn mxfp8_round_fp16(
+    weight: DeviceMutPtr,
+    scales: DevicePtr,
+    codes: DeviceMutPtr,
+    bad: DeviceMutPtr,
+    n: i32,
+    k: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_mxfp8_round_fp16(
+            weight.as_mut_ptr(),
+            scales.as_ptr(),
+            codes.as_mut_ptr(),
+            bad.as_mut_ptr(),
+            n,
+            k,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn gemm_fp16_m8_packed(desc: &OnecatGemmFp16M8PackedDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp16_m8_packed(desc, stream) })?;
+    Ok(())
+}
+
+/// Row factors (`n` i32) and `[records, refused]` (two u32) for packing dense weights at 16, 12 or 8 bits.
+pub fn dense_packed_measure(
+    spec: &OnecatDensePackedSpec,
+    row_factors: DeviceMutPtr,
+    totals: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_dense_packed_measure(
+            spec,
+            row_factors.as_mut_ptr(),
+            totals.as_mut_ptr(),
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Bytes of the packed matrix; an error if the formats do not fit the shape.
+pub fn dense_packed_bytes(spec: &OnecatDensePackedSpec, records: u32) -> Result<usize> {
+    let mut bytes = 0i64;
+    check(unsafe { ffi::onecat_dense_packed_bytes(spec, records, &mut bytes) })?;
+    Ok(usize::try_from(bytes)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dense_packed_pack(
+    spec: &OnecatDensePackedSpec,
+    row_factors: DevicePtr,
+    totals: DeviceMutPtr,
+    packed: DeviceMutPtr,
+    bytes: usize,
+    records: u32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_dense_packed_pack(
+            spec,
+            row_factors.as_ptr(),
+            totals.as_mut_ptr(),
+            packed.as_mut_ptr(),
+            i64::try_from(bytes)?,
+            records,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// One to 32 rows by weights packed at 16, 12 or 8 bits; `call` is that of the FP16 kernels.
+#[inline]
+pub fn gemm_dense_packed(
+    spec: &OnecatDensePackedSpec,
+    call: &OnecatGemmFp16M8PackedDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_dense_packed(spec, call, stream) })?;
     Ok(())
 }
 

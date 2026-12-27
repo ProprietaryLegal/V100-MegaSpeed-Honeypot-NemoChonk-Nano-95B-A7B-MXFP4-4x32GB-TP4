@@ -12,7 +12,7 @@ use onecat_sys::ffi::{
     OnecatSpecCtxKvWriteDesc, OnecatSpecPagedGqaDesc, OnecatStream, OnecatTieredKvLayerDesc,
     OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc,
 };
-use onecat_sys::{Session, check, ffi};
+use onecat_sys::{Comm, Session, check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
@@ -416,6 +416,25 @@ pub fn attn_dcp_token_sparse_mqa(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_dcp_token_sparse_mqa(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_dcp_token_sparse_mqa_pair(
+    desc: &OnecatDcpTokenSparseMqaDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_dcp_token_sparse_mqa_pair(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_dcp_token_sparse_mqa_peer(
+    comm: &Comm,
+    desc: &OnecatDcpTokenSparseMqaDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_dcp_token_sparse_mqa_peer(comm.raw(), desc, stream) })?;
     Ok(())
 }
 

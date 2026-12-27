@@ -107,8 +107,26 @@ impl Mistral5Rank {
             ops_spec::mtp_advance_draft(&adv0, stream)?;
         }
 
+        let stop = self.kstop(eff_b);
+        let mut chain = super::kstop::Chain::default();
         // Steps 1..k: run 1-layer MTP step -> QPN8 Top-32 sample -> advance draft metadata.
         for step in 1..k {
+            if stop {
+                // All ranks just merged the same gathered top-32 and seed.
+                // Price the proposal actually sampled after temperature and filters.
+                let word = dist.draft_tokens[step - 1];
+                let lo = (step - 1) * dist.top_k;
+                let chosen = dist.ids[lo..lo + dist.top_k]
+                    .iter()
+                    .position(|&id| id == word)
+                    .ok_or_else(|| anyhow::anyhow!("sampled token absent from draft law"))?;
+                if chain.push(f64::from(dist.probs[lo + chosen]))? {
+                    dist.draft_tokens.truncate(step);
+                    dist.ids.truncate(step * dist.top_k);
+                    dist.probs.truncate(step * dist.top_k);
+                    break;
+                }
+            }
             let max_kv = base_max_kv_len + (step as i32);
             {
                 let mtp = self.mtp_ref()?;

@@ -26,7 +26,24 @@
 
 namespace onecat::sm70::moe_detail {
 
-template <bool IsW1, bool IsNvfp4>
+// QPN puts the four even nibbles in the low half, the odd ones in the
+// high half. Form the high bytes of four FP16 values together, then interleave
+// each pair with zero low bytes. The 2^-14 bias is undone in the epilogue
+// as in qpn_dequant8_tm, including for subnormal and signed-zero codes.
+static __device__ __forceinline__ void pf_dequant_pairs(uint32_t q, half2 scale,
+                                                       half2 (&b)[4]) {
+  const uint32_t lo = ((q << 4) & 0x80808080u) | ((q << 1) & 0x0e0e0e0eu);
+  const uint32_t hi = (q & 0x80808080u) | ((q >> 3) & 0x0e0e0e0eu);
+  auto times_scale = [=](uint32_t bits) {
+    return __hmul2(*reinterpret_cast<const half2*>(&bits), scale);
+  };
+  b[0] = times_scale(__byte_perm(lo, 0, 0x2404));
+  b[1] = times_scale(__byte_perm(hi, 0, 0x2404));
+  b[2] = times_scale(__byte_perm(lo, 0, 0x3414));
+  b[3] = times_scale(__byte_perm(hi, 0, 0x3414));
+}
+
+template <bool IsW1, bool IsNvfp4, bool SharedScale = false, bool Cached = false>
 __global__ __launch_bounds__(256, 2) void moe_latent_pf_bm128_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ src_act,
@@ -34,7 +51,7 @@ __global__ __launch_bounds__(256, 2) void moe_latent_pf_bm128_kernel(
     const int32_t* __restrict__ gids, const int32_t* __restrict__ goff,
     const int32_t* __restrict__ tile_grp, const int32_t* __restrict__ tile_base,
     const int32_t* __restrict__ tile_cnt, int N, int K, int topk,
-    float clamp_limit) {
+    float clamp_limit, const half* __restrict__ activation = nullptr) {
   const int t_idx = static_cast<int>(blockIdx.y);
   if (t_idx >= *tile_cnt) return;
   const int grp = tile_grp[t_idx];
@@ -56,6 +73,11 @@ __global__ __launch_bounds__(256, 2) void moe_latent_pf_bm128_kernel(
 
   // This warp's share of a tile: a piece of 32 columns, and in groups of 8 rows
   // all of a wide tile or the first or second half of a tall one.
+  // The two halves of a tall tile with an odd number of groups differ by one.
+  // Both take the larger number: the loop is compiled for each number and holds
+  // the block's barriers, and those must be the same instructions for all warps
+  // of a block. What the second half multiplies too much lies past the tile,
+  // like the padding rows of a group, and is never written out.
   struct Share {
     int tn, g0, groups;
     bool wide, valid;
@@ -68,7 +90,7 @@ __global__ __launch_bounds__(256, 2) void moe_latent_pf_bm128_kernel(
     const int groups = (tile_rows + 7) >> 3, half_up = (groups + 1) >> 1;
     const bool second = !v.wide && wid >= 4;
     v.g0 = second ? half_up : 0;
-    v.groups = v.wide ? groups : (second ? groups >> 1 : half_up);
+    v.groups = v.wide ? groups : half_up;
     return v;
   };
   const Share mine = share_of(rows);
@@ -146,16 +168,25 @@ __global__ __launch_bounds__(256, 2) void moe_latent_pf_bm128_kernel(
     const int frag_row = mine.g0 * 32 + (lane & 3) + ((lane & 16) ? 4 : 0);
     auto multiply = [&](const Weights& w, int s) {
       const uint4* const a = sm + (s & 1) * kStage + frag_row;
+      static_assert(!SharedScale || !IsNvfp4);
+      [[maybe_unused]] half2 block_scale;
+      if constexpr (SharedScale) {
+        block_scale = qpn_e8m0_to_half2(static_cast<uint8_t>(w.scales));
+      }
 #pragma unroll
       for (int k8 = 0; k8 < 4; ++k8) {
         const uint2 codes = w.codes[k8 >> 1];
-        const uint8_t scale = static_cast<uint8_t>(
-            IsNvfp4 ? w.scales >> ((k8 >> 1) * 8) : w.scales);
-        const half2 sca = IsNvfp4 ? fp8_e4m3_to_half2_pow7_dup(scale)
-                                  : qpn_e8m0_to_half2(scale);
+        const uint32_t q = (k8 & 1) ? codes.y : codes.x;
         half2 b[4];
-        qpn_dequant8_tm((k8 & 1) ? codes.y : codes.x, sca, b[0], b[1], b[2],
-                        b[3]);
+        if constexpr (SharedScale) {
+          pf_dequant_pairs(q, block_scale, b);
+        } else {
+          const uint8_t scale = static_cast<uint8_t>(
+              IsNvfp4 ? w.scales >> ((k8 >> 1) * 8) : w.scales);
+          const half2 sca = IsNvfp4 ? fp8_e4m3_to_half2_pow7_dup(scale)
+                                    : qpn_e8m0_to_half2(scale);
+          qpn_dequant8_tm(q, sca, b[0], b[1], b[2], b[3]);
+        }
         const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&b[0]);
         const uint32_t b23 = *reinterpret_cast<const uint32_t*>(&b[1]);
         const uint32_t b45 = *reinterpret_cast<const uint32_t*>(&b[2]);
@@ -251,7 +282,12 @@ __global__ __launch_bounds__(256, 2) void moe_latent_pf_bm128_kernel(
     uint4 v = sm[(((row >> 3) << (col8_bits - 2)) + (col8 >> 2)) * 32 +
                  (row & 7) * 4 + (col8 & 3)];
     if (row & 4) v = make_uint4(v.z, v.w, v.x, v.y);
-    if constexpr (IsW1) {
+    if constexpr (Cached) {
+      static_assert(IsW1 && SharedScale);
+      auto* const h = reinterpret_cast<half*>(&v);
+#pragma unroll
+      for (int p = 0; p < 8; ++p) h[p] = __ldg(activation + __half_as_ushort(h[p]));
+    } else if constexpr (IsW1) {
       half2* const h = reinterpret_cast<half2*>(&v);
 #pragma unroll
       for (int p = 0; p < 4; ++p) {

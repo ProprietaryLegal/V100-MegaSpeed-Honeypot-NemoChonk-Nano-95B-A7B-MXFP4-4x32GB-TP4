@@ -33,6 +33,11 @@ OnecatStatus onecat_gemm_fp16(OnecatSession sess,
                               const OnecatGemmFp16Desc* desc,
                               OnecatStream stream);
 
+// SM70 prompt router only: [4096,3072] times [512,3072]^T, FP32 logits.
+OnecatStatus onecat_gemm_fp16_prompt_router(OnecatSession sess,
+                                            const OnecatGemmFp16Desc* desc,
+                                            OnecatStream stream);
+
 // Has cuBLAS load the code that these products need. It loads it when a call
 // first needs some, and with CUDA_MODULE_LOADING=EAGER that call waits until
 // every GPU of the process is idle. In a pass with exchanges they never are:
@@ -252,6 +257,13 @@ OnecatStatus onecat_fp16_pack_m8_concat(const void* const* srcs,
                                         void* dst_packed, int32_t k,
                                         int32_t tile, OnecatStream stream);
 
+// Rounds an [n, k] FP16 matrix in place to MXFP8 (E4M3, one power-of-two FP32 scale for 32 inputs of a row,
+// `scales_fp32` [n, k / 32]). `codes_out` (optional, [n, k] bytes) receives the codes, `bad_u32` is increased by the
+// number of weights whose scale or value the format does not allow; those are left as they are.
+OnecatStatus onecat_mxfp8_round_fp16(void* weight_fp16, const void* scales_fp32,
+                                     void* codes_out, void* bad_u32, int32_t n,
+                                     int32_t k, OnecatStream stream);
+
 typedef struct OnecatGemmFp16M8PackedDesc {
   const void* a;
   const void* w_packed;
@@ -273,6 +285,7 @@ typedef struct OnecatGemmFp16M8PackedDesc {
   int32_t k0;              // Columns of `a` (mult of 16; 0 when a1 == NULL)
   int32_t k1;              // Columns of `a1` (mult of 16; 0 when a1 == NULL)
   int32_t a1_row_stride;   // Row stride of `a1` in FP16 elems (0 = contiguous k1)
+  int32_t weight_load;     // SM70, m <= 16: 0 = ld.cs, 1 = read-only evict-first load. The output is the same.
 } OnecatGemmFp16M8PackedDesc;
 
 OnecatStatus onecat_gemm_fp16_m8_packed(const OnecatGemmFp16M8PackedDesc* desc,
@@ -280,6 +293,40 @@ OnecatStatus onecat_gemm_fp16_m8_packed(const OnecatGemmFp16M8PackedDesc* desc,
 
 OnecatStatus onecat_gemm_fp16_m8_packed_split(
     const OnecatGemmFp16M8PackedDesc* desc, OnecatStream stream);
+
+// ---- Dense weights packed at 16, 12 or 8 bits (sm70/kernels/gemm/dense_packed.h) ----
+// 16 and 12 bits give the bytes of onecat_gemm_fp16_m8_packed; 8 bits are the maker's MXFP8 rounding of the weights.
+typedef struct OnecatDensePackedSpec {
+  const void* const* weights;  // FP16 sources in row order: up to six below each other, or two beside each other
+  const void* const* scales;   // FP32 [rows, inputs / 32] of each source read at 8 bits, NULL for the others
+  const int32_t* counts;       // rows (inputs if by_k) of each source
+  int32_t num_srcs;
+  int32_t by_k;                // the sources lie beside each other; zeros follow up to k
+  int32_t n;
+  int32_t k;
+  int32_t tile;                // 8, 16 or 32 rows a block
+  int32_t split_n;             // rows below it have format0, the others format1 (n: all format0)
+  int32_t split_k;             // the same for inputs (k: all format0)
+  int32_t format0;             // bits: 16, 12 or 8
+  int32_t format1;
+} OnecatDensePackedSpec;
+
+// Writes each row's factor ([n] int32) and two uint32: the records to make room for, and what the formats cannot hold.
+OnecatStatus onecat_dense_packed_measure(const OnecatDensePackedSpec* spec,
+                                         void* row_factors_i32,
+                                         void* totals_u32, OnecatStream stream);
+OnecatStatus onecat_dense_packed_bytes(const OnecatDensePackedSpec* spec,
+                                       uint32_t records, int64_t* bytes);
+OnecatStatus onecat_dense_packed_pack(const OnecatDensePackedSpec* spec,
+                                      const void* row_factors_i32,
+                                      void* totals_u32, void* packed,
+                                      int64_t bytes, uint32_t records,
+                                      OnecatStream stream);
+// 1 to 32 rows. `call` as for onecat_gemm_fp16_m8_packed (`outputs` NULL) or ..._split, with w_packed the packed
+// matrix; its n, k, tile and warps are not read; alpha must be 1, beta 0.
+OnecatStatus onecat_gemm_dense_packed(const OnecatDensePackedSpec* spec,
+                                      const OnecatGemmFp16M8PackedDesc* call,
+                                      OnecatStream stream);
 
 // ---- Wave-3 GEMM: Fused NVFP4 QKVZ+BA / Split-4 / M=1 Argmax, QPN8/QPN4 ----
 typedef struct OnecatNvfp4QkvzBaDesc {
@@ -408,6 +455,10 @@ OnecatStatus onecat_qpn_gather_rows_fp16(const void* src,
                                          const int32_t* row_ids, void* dst,
                                          int32_t num_rows, int32_t k,
                                          OnecatStream stream);
+
+// As certify_fp16, also retain the single draft row of n FP16 coarse scores.
+OnecatStatus onecat_lm_head_int4_qpn4_certify_scores(
+    const OnecatLmHeadQpnDesc* desc, void* scores, OnecatStream stream);
 
 OnecatStatus onecat_lm_head_int4_qpn4_certify_fp16_sm70(
     const OnecatLmHeadQpnDesc* desc, OnecatStream stream);

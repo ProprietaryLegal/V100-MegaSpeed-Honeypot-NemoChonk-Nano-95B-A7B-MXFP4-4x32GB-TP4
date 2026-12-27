@@ -15,6 +15,7 @@ using onecat::sm70::check_kernel_launch;
 using onecat::sm70::fp16_detail::ensure_max_shared_carveout;
 using onecat::sm70::fp16_detail::hmma_k16_smem_step;
 using onecat::sm70::fp16_detail::hmma_k8_smem_step;
+using onecat::sm70::fp16_detail::load_packed_weight;
 using onecat::sm70::fp16_detail::m8_clamped_relu2;
 using onecat::sm70::fp8_detail::PackConcatPod;
 using onecat::sm70::fp8_detail::SplitOutPod;
@@ -882,7 +883,7 @@ __global__ __launch_bounds__(256, 4) void fp16_pack_m8_concat_kernel(
   }
 }
 
-template <int Warps, int Tile, bool kSplitOut, bool kExtraEpi>
+template <int Warps, int Tile, bool kSplitOut, bool kExtraEpi, bool kNc>
 __global__ __launch_bounds__(
     Warps * 32, (Warps == 16) ? 1 : ((Warps == 4) ? 4 : ((Tile == 32) ? 2 : 3)))
 void fp16_m8_packed_kernel(void* __restrict__ output_raw, SplitOutPod split_pod,
@@ -946,8 +947,8 @@ void fp16_m8_packed_kernel(void* __restrict__ output_raw, SplitOutPod split_pod,
 
   auto load_wa = [&](const half* wp, const half* xp, uint4& wf0, uint4& wf1,
                      uint4& af0, uint4& af1) {
-    wf0 = __ldcs(reinterpret_cast<const uint4*>(wp));
-    wf1 = __ldcs(reinterpret_cast<const uint4*>(wp + 8));
+    wf0 = load_packed_weight<kNc>(wp);
+    wf1 = load_packed_weight<kNc>(wp + 8);
     if (xp != nullptr) {
       af0 = __ldg(reinterpret_cast<const uint4*>(xp));
       af1 = __ldg(reinterpret_cast<const uint4*>(xp + 8));
@@ -1364,6 +1365,7 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed(
   SplitOutPod dummy{};
   const bool extra =
       (beta != 0.0f) || (clamp_limit != 0.0f) || (out_fp32 != 0) || dual_a;
+  const bool nc = desc->weight_load != 0;
   if (m > 16) {
     return onecat::sm70::fp16_detail::launch_fp16_m32_to_m64_packed(
         c, ah, a1h, wh, m, n, k, k0, k1, tile, warps, a_row_stride,
@@ -1372,10 +1374,10 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed(
   if (m > 8) {
     return onecat::sm70::fp16_detail::launch_fp16_m16_packed(
         c, ah, a1h, wh, m, n, k, k0, k1, tile, warps, a_row_stride,
-        a1_row_stride, alpha, beta, clamp_limit, out_fp32, extra, cu_stream);
+        a1_row_stride, alpha, beta, clamp_limit, out_fp32, extra, nc, cu_stream);
   }
 #define LAUNCH_M8(W, T, E)                                                     \
-  fp16_m8_packed_kernel<W, T, false, E>                                        \
+  fp16_m8_packed_kernel<W, T, false, (E) & 1, ((E) & 2) != 0>                  \
       <<<static_cast<unsigned int>(n / T), W * 32, 0, cu_stream>>>(            \
           c, dummy, ah, a1h, wh, m, n, k, k0, k1, a_row_stride, a1_row_stride, \
           alpha, beta, clamp_limit, out_fp32)
@@ -1389,7 +1391,12 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed(
     else if (tile == 32 && warps == 8) { LAUNCH_M8(8, 32, E); }               \
     else { LAUNCH_M8(16, 32, E); }                                            \
   } while (0)
-  if (!extra) { DISPATCH_M8(false); } else { DISPATCH_M8(true); }
+  switch ((extra ? 1 : 0) | (nc ? 2 : 0)) {
+    case 0: DISPATCH_M8(0); break;
+    case 1: DISPATCH_M8(1); break;
+    case 2: DISPATCH_M8(2); break;
+    default: DISPATCH_M8(3); break;
+  }
 #undef DISPATCH_M8
 #undef LAUNCH_M8
   return check_kernel_launch("fp16_m8_packed_kernel");
@@ -1460,6 +1467,7 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
   const auto *ah = static_cast<const half*>(a), *a1h = static_cast<const half*>(desc->a1),
              *wh = static_cast<const half*>(w_packed);
   const bool extra = n_split_a || (desc->clamp_limit != 0.0f);
+  const bool nc = desc->weight_load != 0;
   if (m > 16) {
     return onecat::sm70::fp16_detail::launch_fp16_m32_to_m64_packed_split(
         pod, ah, a1h, wh, m, total_n, k, desc->k0, tile, warps,
@@ -1470,10 +1478,10 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
     return onecat::sm70::fp16_detail::launch_fp16_m16_packed_split(
         pod, ah, a1h, wh, m, total_n, k, desc->k0, tile, warps,
         desc->a_row_stride, desc->a1_row_stride, alpha, desc->clamp_limit,
-        desc->out_fp32, extra, cu_stream);
+        desc->out_fp32, extra, nc, cu_stream);
   }
 #define LAUNCH_M8_S(W, T, E)                                                   \
-  fp16_m8_packed_kernel<W, T, true, E>                                         \
+  fp16_m8_packed_kernel<W, T, true, (E) & 1, ((E) & 2) != 0>                   \
       <<<static_cast<unsigned int>(total_n / T), W * 32, 0, cu_stream>>>(      \
           nullptr, pod, ah, a1h, wh, m, total_n, k, desc->k0, 0,               \
           desc->a_row_stride, desc->a1_row_stride, alpha, 0.0f,                \
@@ -1487,7 +1495,12 @@ extern "C" OnecatStatus onecat_gemm_fp16_m8_packed_split(
     else if (tile == 32 && warps == 8) { LAUNCH_M8_S(8, 32, E); }              \
     else { LAUNCH_M8_S(16, 32, E); }                                           \
   } while (0)
-  if (!extra) { DISPATCH_M8_S(false); } else { DISPATCH_M8_S(true); }
+  switch ((extra ? 1 : 0) | (nc ? 2 : 0)) {
+    case 0: DISPATCH_M8_S(0); break;
+    case 1: DISPATCH_M8_S(1); break;
+    case 2: DISPATCH_M8_S(2); break;
+    default: DISPATCH_M8_S(3); break;
+  }
 #undef DISPATCH_M8_S
 #undef LAUNCH_M8_S
   return check_kernel_launch("fp16_m8_packed_split_kernel");

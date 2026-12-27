@@ -130,6 +130,42 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16(
 OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
 
+// As above without residual, but each rank receives only its own quarter of the
+// columns: out_local is [num_tokens, out_stride] FP16, columns
+// [rank * hidden_size / 4, (rank + 1) * hidden_size / 4) of the normalized sum.
+// hidden_inout is scratch afterwards. Four ranks with NVLink P2P only.
+OnecatStatus onecat_comm_prefill_push_rs_rms_norm_own_cols_fp16(
+    OnecatComm comm, const OnecatCommRmsNormDesc* desc, void* out_local,
+    int32_t out_stride, OnecatStream stream);
+
+// The three exchanges below in their second form (nvlink_rows_direct.cuh): the same arguments and bytes, stored straight into the
+// other ranks' buffers. `own_rows_norm` is onecat_comm_prefill_push_rs_rms_norm_own_rows_fp16 for 768 columns.
+OnecatStatus onecat_comm_prefill_rows_to_cols_direct(
+    OnecatComm comm, const void* src, void* dst, int32_t rows_each,
+    int32_t cols_each, OnecatStream stream);
+OnecatStatus onecat_comm_prefill_gather_routes_direct(
+    OnecatComm comm, void* latent_fp16, int32_t* ids, float* weights,
+    int32_t rows_each, int32_t latent_dim, int32_t top_k, OnecatStream stream);
+OnecatStatus onecat_comm_prefill_own_rows_norm_direct(
+    OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
+
+// Every rank of four holds its own cols_each columns of all rows, src [4 * rows_each, cols_each] FP16; afterwards rank r has all
+// columns of its own rows [r * rows_each, (r + 1) * rows_each), dst [rows_each, 4 * cols_each]. One launch.
+OnecatStatus onecat_comm_prefill_rows_to_cols_fp16(
+    OnecatComm comm, const void* src, void* dst, int32_t rows_each,
+    int32_t cols_each, OnecatStream stream);
+
+// Rank r of four has filled rows [r * rows_each, (r + 1) * rows_each) of all three arrays, [4 * rows_each, latent_dim] FP16 and
+// [4 * rows_each, top_k] ids and weights; afterwards every rank has all rows. One launch.
+OnecatStatus onecat_comm_prefill_gather_routes(
+    OnecatComm comm, void* latent_fp16, int32_t* ids, float* weights,
+    int32_t rows_each, int32_t latent_dim, int32_t top_k, OnecatStream stream);
+
+// As onecat_comm_prefill_push_rs_rms_norm_ag_fp16 without a residual, but nothing is gathered: hidden_inout holds the
+// normalized sum in the caller's own rows, and the other rows are what they were. Four ranks with NVLink P2P only.
+OnecatStatus onecat_comm_prefill_push_rs_rms_norm_own_rows_fp16(
+    OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
+
 // Fused AllReduce + gated segment residual add + optional modulated segment
 // RMSNorm (FP16). Uses 1-kernel sequence-parallel NVLink PUSH RS+Add+Norm+AG
 // when `comm` has verified full-mesh NVLink P2P and `sp_residual` is true, and
@@ -212,8 +248,31 @@ typedef struct OnecatCommWideResDesc {
 OnecatStatus onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
     OnecatComm comm, const OnecatCommWideResDesc* desc, OnecatStream stream);
 
+// The same bytes from one small program for any number of reads (four ranks; with two, the step above).
+OnecatStatus onecat_comm_1stage_push_wide_res_rmsnorm_fp16_slim(
+    OnecatComm comm, const OnecatCommWideResDesc* desc, OnecatStream stream);
+
+// TP4 full mesh, 3072 columns, 4..4096 rows divisible by four. Outputs
+// must be distinct, peer-writable allocations separate from the inputs.
+// Row flags: 1 update already complete, 2/4 first/second output own rows only.
+OnecatStatus onecat_comm_prefill_wide_res_fast_fp16(
+    OnecatComm comm, const OnecatCommWideResDesc* desc, int32_t flags,
+    OnecatStream stream);
+
 OnecatStatus onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(
     OnecatComm comm, const OnecatCommWideResDesc* desc, OnecatStream stream);
+
+// As above for four ranks when the next layer needs less. Rows of rank r are [r * num_tokens / 4, (r + 1) * num_tokens / 4).
+//   UPDATE_OWN  update_partial already holds the complete sum for the caller's own rows: nothing is reduced
+//   OUT1_OWN    out1 is written for the caller's own rows only: nothing is gathered
+//   OUT2_OWN    the same for out2
+// Flags without any exchange left, or OUT1_OWN together with a second read, are refused.
+#define ONECAT_ROWS_UPDATE_OWN 1
+#define ONECAT_ROWS_OUT1_OWN 2
+#define ONECAT_ROWS_OUT2_OWN 4
+OnecatStatus onecat_comm_prefill_wide_res_rows_fp16(
+    OnecatComm comm, const OnecatCommWideResDesc* desc, int32_t flags,
+    OnecatStream stream);
 
 // 1-stage zero-barrier sentinel-push AllReduce + deterministic FP32 MoE
 // route-sum + RMSNorm (FP16 output, decode M <= 32, top_k <= 32).
@@ -231,6 +290,12 @@ typedef struct OnecatCommMoeRouteSumRmsNormDesc {
 } OnecatCommMoeRouteSumRmsNormDesc;
 
 OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
+    OnecatComm comm, const OnecatCommMoeRouteSumRmsNormDesc* desc,
+    OnecatStream stream);
+
+// The same bytes from a smaller program (four ranks, top_k 10, hidden_size up to 2048;
+// otherwise the step above).
+OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16_slim(
     OnecatComm comm, const OnecatCommMoeRouteSumRmsNormDesc* desc,
     OnecatStream stream);
 

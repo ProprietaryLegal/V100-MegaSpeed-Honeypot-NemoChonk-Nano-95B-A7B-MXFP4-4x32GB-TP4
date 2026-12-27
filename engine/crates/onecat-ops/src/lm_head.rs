@@ -263,3 +263,33 @@ pub fn lm_head_int8_qpn8_topk_sm70(
     check(unsafe { ffi::onecat_lm_head_int8_qpn8_topk_sm70(desc, top_k, stream) })?;
     Ok(())
 }
+
+pub fn lm_head_m5_projected(
+    desc: &OnecatLmHeadQpnDesc,
+    projection: DevicePtr,
+    projected: DeviceMutPtr,
+    width: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_lm_head_m5_projected(
+            desc,
+            projection.as_ptr(),
+            projected.as_mut_ptr(),
+            width,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+pub fn lm_head_int4_qpn4_certify_scores(
+    desc: &OnecatLmHeadQpnDesc,
+    scores: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_lm_head_int4_qpn4_certify_scores(desc, scores.as_mut_ptr(), stream)
+    })?;
+    Ok(())
+}

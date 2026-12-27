@@ -422,6 +422,7 @@ pub(super) fn apply_wake_reports(
         .with_split_saves(split_saves)
         .with_l2_state_cache(l2_state_slots)
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
+        .with_kstop(scheduler.kstop)
         .with_mtp_prefix_next(
             sched_cfg
                 .model_family

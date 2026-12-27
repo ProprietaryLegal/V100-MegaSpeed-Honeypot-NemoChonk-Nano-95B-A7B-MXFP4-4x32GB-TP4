@@ -32,6 +32,12 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "v41",
     "gdn_chunk",
     "mla_index_score_int8_h4",
+    // Volta 128x128 prompt router. 128 FP32 accumulators per thread,
+    // 226 registers and 32 KiB shared per CTA, zero stack and local bytes.
+    "_ZN9prompt_tn13prompt_kernelILi128ELi128ELi64ELi64EEEvPK6__halfS3_Pviibb",
+    // Both multiplies of a routed expert for 48 rows. 192 FP32 accumulators per thread,
+    // 254 registers with 256 threads and 96 KiB shared: one CTA fills an SM.
+    "_ZN6onecat4sm7010moe_detail10pf_whole48E",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,6 +511,22 @@ Resource usage:
         assert_eq!(rows[0].status, "ALLOW", "{}", rows[0].reason);
         assert_eq!(rows[1].status, "FAIL");
         assert!(rows[1].reason.contains("16B > 0B"));
+    }
+
+    #[test]
+    fn allows_the_whole_expert_kernel_only_without_a_spill() {
+        let dump = "\
+ Function _ZN6onecat4sm7010moe_detail10pf_whole48EPKhS3_PKf:
+  REG:254 STACK:0 SHARED:0 LOCAL:0
+ Function _ZN6onecat4sm7010moe_detail10pf_whole48EPKhS3_PKf:
+  REG:254 STACK:8 SHARED:0 LOCAL:0
+ Function _ZN6onecat4sm7010moe_detail9pf_full40ILb1EEEvPKhS4_PKf:
+  REG:130 STACK:0 SHARED:0 LOCAL:0
+";
+        let rows = parse_resource_usage(dump, 128, 0);
+        assert_eq!(rows[0].status, "ALLOW", "{}", rows[0].reason);
+        assert_eq!(rows[1].status, "FAIL");
+        assert_eq!(rows[2].status, "FAIL");
     }
 
     #[test]

@@ -15,6 +15,8 @@
 #include "moe_fused_common.cuh"
 #include "moe_latent_router.cuh"
 #include "moe_mxfp4_pf_bm128.cuh"
+#include "moe_mxfp4_pf_bm40.cuh"
+#include "moe_mxfp4_pf_whole.cuh"
 
 #include <atomic>
 #include <type_traits>
@@ -580,7 +582,15 @@ inline bool latent_chunk_grid_ok(int M, int E, int top_k) {
 // rest serves it better as cache, so it asks for 60%, not for the maximum.
 constexpr int kPrefillSharedPercent = 60;
 
-template <bool IsW1, bool IsNvfp4>
+// The epilogue input is already rounded to half. For a long prompt,
+// evaluate each possible input once, including signed zeros and subnormals.
+__global__ void build_clamped_relu2(half* table, float limit) {
+  const int i = int(blockIdx.x) * 256 + threadIdx.x;
+  const float x = __half2float(__ushort_as_half(static_cast<unsigned short>(i)));
+  table[i] = __float2half_rn(onecat::sm70::moe_detail::bm16_clamped_relu2_of_half(x, limit));
+}
+
+template <bool IsW1, bool IsNvfp4, bool SharedScale, bool Cached = false>
 inline void ensure_pf_bm128_smem() {
   static std::atomic<uint32_t> carve_mask{0u};
   int cur_dev = 0;
@@ -589,14 +599,42 @@ inline void ensure_pf_bm128_smem() {
       (cur_dev >= 0 && cur_dev < 32) ? (1u << cur_dev) : 0u;
   if (dbit == 0u ||
       (carve_mask.load(std::memory_order_relaxed) & dbit) == 0u) {
-    (void)cudaFuncSetAttribute(moe_latent_pf_bm128_kernel<IsW1, IsNvfp4>,
+    (void)cudaFuncSetAttribute(moe_latent_pf_bm128_kernel<IsW1, IsNvfp4, SharedScale, Cached>,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
                                kPrefillSharedPercent);
     if (dbit != 0u) carve_mask.fetch_or(dbit, std::memory_order_relaxed);
   }
 }
 
-template <bool IsNvfp4, bool OutFp32>
+// How the prompt path cuts its tiles: up to 128 rows of an expert in one launch a
+// multiply; full groups of 40 rows with two strips a warp and the rest as before;
+// or up to 48 rows with both multiplies in one block.
+enum class PromptTiles { kRows128, kStrips40, kWhole48 };
+
+inline PromptTiles prompt_tiles(int scale_mode) {
+  if (scale_mode == 5) return PromptTiles::kStrips40;
+  if (scale_mode == 6) return PromptTiles::kWhole48;
+  return PromptTiles::kRows128;
+}
+
+// More than 48 KiB of shared memory have to be allowed, for each card once.
+inline OnecatStatus allow_whole48_smem() {
+  static std::atomic<uint32_t> allowed{0u};
+  int device = 0;
+  OnecatStatus st = onecat::detail::check_cuda(cudaGetDevice(&device), "whole48 cudaGetDevice");
+  if (st != ONECAT_OK) return st;
+  const uint32_t bit = device < 32 ? 1u << device : 0u;
+  if (bit && (allowed.load(std::memory_order_relaxed) & bit)) return ONECAT_OK;
+  st = onecat::detail::check_cuda(
+      cudaFuncSetAttribute(onecat::sm70::moe_detail::pf_whole48,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           onecat::sm70::moe_detail::kWholeSharedBytes),
+      "whole48 shared memory");
+  if (st == ONECAT_OK) allowed.fetch_or(bit, std::memory_order_relaxed);
+  return st;
+}
+
+template <bool IsNvfp4, bool OutFp32, bool SharedScale, bool Cached>
 OnecatStatus moe_latent_run_chunk(
     const half* hidden, const uint8_t* w1_qcodes, const uint8_t* w1_qscales,
     const float* w1_gscales, const uint8_t* w2_qcodes,
@@ -605,7 +643,9 @@ OnecatStatus moe_latent_run_chunk(
     uint8_t* ws, int M, int E, int top_k, int H, int I, float clamp_limit,
     bool defer_route_sum, const float* router_logits_fp32,
     const float* router_biases, int32_t* out_expert_ids,
-    float* out_expert_weights, float routed_scale, cudaStream_t cu_stream) {
+    float* out_expert_weights, float routed_scale, cudaStream_t cu_stream,
+    const int32_t* drops = nullptr, PromptTiles cut = PromptTiles::kRows128) {
+  const bool strips = cut == PromptTiles::kStrips40;
   const int S = M * top_k;
   const int ngroups_max = std::min(S, E);
   const bool use_decode = (M <= kDecodeMaxTokens);
@@ -638,10 +678,14 @@ OnecatStatus moe_latent_run_chunk(
   if (use_decode) {
     if (router_logits_fp32 != nullptr && M <= 6 && S <= 64 && E <= 512 &&
         top_k <= 16) {
-      moe_latent_sigmoid_topk_plan_kernel<<<1, static_cast<unsigned>(M * 128), 0,
-                                            cu_stream>>>(
-          router_logits_fp32, router_biases, out_expert_ids, out_expert_weights,
-          perm, gids, goff, M, E, top_k, ngroups_max, routed_scale);
+      auto launch = [&](auto prefix) {
+        moe_latent_sigmoid_topk_plan_kernel<decltype(prefix)::value>
+            <<<1, static_cast<unsigned>(M * 128), 0, cu_stream>>>(
+                router_logits_fp32, router_biases, out_expert_ids, out_expert_weights,
+                perm, gids, goff, M, E, top_k, ngroups_max, routed_scale, drops);
+      };
+      if (drops) launch(std::true_type{});
+      else launch(std::false_type{});
       st = check_kernel_launch("moe_latent_sigmoid_topk_plan_kernel");
       if (st != ONECAT_OK) return st;
     } else if (router_logits_fp32 != nullptr && M <= 64 && S <= 640 &&
@@ -785,48 +829,110 @@ OnecatStatus moe_latent_run_chunk(
                                 cu_stream);
   if (st != ONECAT_OK) return st;
 
+  const dim3 grid_sum(static_cast<unsigned>(ceil_div(H / 4, 64)),
+                      static_cast<unsigned>(std::min(M, 65535)));
+  auto sum_routes = [&] {
+    moe_latent_route_sum_prefill_kernel<OutFp32><<<grid_sum, 64, 0, cu_stream>>>(
+        static_cast<const half*>(down_buf), expert_weights, inv_perm, output, M,
+        top_k, H);
+    return check_kernel_launch("moe_latent_route_sum_prefill_kernel");
+  };
+
+  if constexpr (Cached) {
+    if (cut == PromptTiles::kWhole48) {
+      namespace md = onecat::sm70::moe_detail;
+      // W1's result never leaves the block. Its place holds the table of the
+      // activation and the list of tiles.
+      auto* const table = inter_buf;
+      auto* const tiles = reinterpret_cast<int32_t*>(table + 65536);
+      const int tiles_max = md::whole_tiles_max(S, E);
+      if (inter_bytes < 65536 * sizeof(half) + tiles_max * sizeof(int32_t)) {
+        onecat::detail::set_last_error("whole48 requires W1's scratch for its table and tiles");
+        return ONECAT_ERR_INVALID_ARG;
+      }
+      st = allow_whole48_smem();
+      if (st != ONECAT_OK) return st;
+      build_clamped_relu2<<<256, 256, 0, cu_stream>>>(table, clamp_limit);
+      st = check_kernel_launch("build_clamped_relu2");
+      if (st != ONECAT_OK) return st;
+      md::plan_whole48<<<1, md::kWholePlanThreads, 0, cu_stream>>>(goff, gids, tiles, tile_cnt);
+      st = check_kernel_launch("plan_whole48");
+      if (st != ONECAT_OK) return st;
+      md::pf_whole48<<<tiles_max, md::kWholeThreads, md::kWholeSharedBytes, cu_stream>>>(
+          w1_qcodes, w1_qscales, w1_gscales, w2_qcodes, w2_qscales, w2_gscales, hidden,
+          static_cast<half*>(down_buf), perm, tiles, tile_cnt, table);
+      st = check_kernel_launch("pf_whole48");
+      return st == ONECAT_OK ? sum_routes() : st;
+    }
+  }
+
   st = onecat::detail::check_cuda(
-      cudaMemsetAsync(tile_cnt, 0, sizeof(int32_t), cu_stream),
+      cudaMemsetAsync(tile_cnt, 0, (strips ? 2 : 1) * sizeof(int32_t), cu_stream),
       "moe_latent cudaMemsetAsync(tile_cnt)");
   if (st != ONECAT_OK) return st;
 
-  moe_latent_build_mtiles_kernel<128>
-      <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
-         cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
-  st = check_kernel_launch("moe_latent_build_mtiles_kernel(128)");
+  if (strips) {
+    onecat::sm70::moe_detail::plan_full40<<<2, 256, 0, cu_stream>>>(
+        goff, gids, counts, tile_grp, tile_base, tile_cnt);
+  } else {
+    moe_latent_build_mtiles_kernel<128>
+        <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
+           cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
+  }
+  st = check_kernel_launch(strips ? "plan_full40" : "moe_latent_build_mtiles_kernel(128)");
   if (st != ONECAT_OK) return st;
 
-  ensure_pf_bm128_smem<true, IsNvfp4>();
-  ensure_pf_bm128_smem<false, IsNvfp4>();
+  if constexpr (Cached) {
+    // The W2 destination is dead until W1 has finished. No extra workspace.
+    if (down_bytes < 65536 * sizeof(half)) {
+      onecat::detail::set_last_error("XPP requires 65536 half words of W2 scratch");
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    build_clamped_relu2<<<256, 256, 0, cu_stream>>>(static_cast<half*>(down_buf), clamp_limit);
+    st = check_kernel_launch("build_clamped_relu2");
+    if (st != ONECAT_OK) return st;
+    if (strips) {
+      onecat::sm70::moe_detail::pf_full40<true><<<dim3(4, S / 40), 128, 0, cu_stream>>>(
+          w1_qcodes, w1_qscales, w1_gscales, hidden, inter_buf, perm, counts, tile_cnt,
+          static_cast<const half*>(down_buf));
+      st = check_kernel_launch("pf_full40(w1)");
+      if (st != ONECAT_OK) return st;
+    }
+  }
+  ensure_pf_bm128_smem<true, IsNvfp4, SharedScale, Cached>();
+  ensure_pf_bm128_smem<false, IsNvfp4, SharedScale>();
 
   const dim3 grid_w1(static_cast<unsigned>(((I >> 5) + 3) / 4),
                      static_cast<unsigned>(max_tiles));
-  moe_latent_pf_bm128_kernel<true, IsNvfp4><<<grid_w1, 256, 0, cu_stream>>>(
+  moe_latent_pf_bm128_kernel<true, IsNvfp4, SharedScale, Cached><<<grid_w1, 256, 0, cu_stream>>>(
       w1_qcodes, w1_qscales, w1_gscales, hidden, inter_buf, perm, gids, goff,
-      tile_grp, tile_base, tile_cnt, I, H, top_k, clamp_limit);
+      tile_grp, tile_base, tile_cnt, I, H, top_k, clamp_limit,
+      Cached ? static_cast<const half*>(down_buf) : nullptr);
   st = check_kernel_launch("moe_latent_pf_bm128_kernel(w1)");
   if (st != ONECAT_OK) return st;
 
   const dim3 grid_w2(static_cast<unsigned>(((H >> 5) + 3) / 4),
                      static_cast<unsigned>(max_tiles));
-  moe_latent_pf_bm128_kernel<false, IsNvfp4><<<grid_w2, 256, 0, cu_stream>>>(
+  moe_latent_pf_bm128_kernel<false, IsNvfp4, SharedScale><<<grid_w2, 256, 0, cu_stream>>>(
       w2_qcodes, w2_qscales, w2_gscales, inter_buf,
       static_cast<half*>(down_buf), perm, gids, goff, tile_grp, tile_base,
       tile_cnt, H, I, top_k, 0.0f);
   st = check_kernel_launch("moe_latent_pf_bm128_kernel(w2)");
   if (st != ONECAT_OK) return st;
+  if (strips) {
+    onecat::sm70::moe_detail::pf_full40<false><<<dim3(3, S / 40), 128, 0, cu_stream>>>(
+        w2_qcodes, w2_qscales, w2_gscales, inter_buf, static_cast<half*>(down_buf),
+        perm, counts, tile_cnt, nullptr);
+    st = check_kernel_launch("pf_full40(w2)");
+    if (st != ONECAT_OK) return st;
+  }
 
-  const dim3 grid_sum(static_cast<unsigned>(ceil_div(H / 4, 64)),
-                      static_cast<unsigned>(std::min(M, 65535)));
-  moe_latent_route_sum_prefill_kernel<OutFp32><<<grid_sum, 64, 0, cu_stream>>>(
-      static_cast<const half*>(down_buf), expert_weights, inv_perm, output, M,
-      top_k, H);
-  return check_kernel_launch("moe_latent_route_sum_prefill_kernel");
+  return sum_routes();
 }
 
-template <bool IsNvfp4, bool OutFp32>
+template <bool IsNvfp4, bool OutFp32, bool SharedScale = false, bool Cached = false>
 OnecatStatus moe_latent_forward_dispatch(const OnecatMoeMxfp4LatentDesc* desc,
-                                         cudaStream_t cu_stream) {
+                                         cudaStream_t cu_stream, const int32_t* drops) {
   const int M = desc->num_tokens;
   const int E = desc->num_experts;
   const int top_k = desc->top_k;
@@ -886,13 +992,13 @@ OnecatStatus moe_latent_forward_dispatch(const OnecatMoeMxfp4LatentDesc* desc,
         const int tok_off = t0 + st0;
         void* out_ptr = static_cast<uint8_t*>(desc->output) +
                         static_cast<size_t>(tok_off) * H * out_elem_bytes;
-        OnecatStatus st = moe_latent_run_chunk<IsNvfp4, OutFp32>(
+        OnecatStatus st = moe_latent_run_chunk<IsNvfp4, OutFp32, SharedScale, Cached>(
             x_h + static_cast<size_t>(tok_off) * H, w1c, w1s, desc->w1_gscales,
             w2c, w2s, desc->w2_gscales,
             desc->expert_ids + static_cast<size_t>(tok_off) * top_k,
             desc->expert_weights + static_cast<size_t>(tok_off) * top_k,
             out_ptr, ws, scm, E, top_k, H, I, desc->clamp_limit, false, nullptr,
-            nullptr, nullptr, nullptr, 0.0f, cu_stream);
+            nullptr, nullptr, nullptr, 0.0f, cu_stream, nullptr, prompt_tiles(desc->scale_mode));
         if (st != ONECAT_OK) return st;
       }
       continue;
@@ -908,12 +1014,12 @@ OnecatStatus moe_latent_forward_dispatch(const OnecatMoeMxfp4LatentDesc* desc,
         (desc->expert_weights != nullptr)
             ? (desc->expert_weights + static_cast<size_t>(t0) * top_k)
             : nullptr;
-    OnecatStatus st = moe_latent_run_chunk<IsNvfp4, OutFp32>(
+    OnecatStatus st = moe_latent_run_chunk<IsNvfp4, OutFp32, SharedScale, Cached>(
         x_h + static_cast<size_t>(t0) * H, w1c, w1s, desc->w1_gscales, w2c, w2s,
         desc->w2_gscales, chunk_eids, chunk_ews, out_ptr, ws, cm, E, top_k, H,
         I, desc->clamp_limit, desc->defer_route_sum, desc->router_logits_fp32,
         desc->router_biases, desc->out_expert_ids, desc->out_expert_weights,
-        desc->routed_scale, cu_stream);
+        desc->routed_scale, cu_stream, drops, prompt_tiles(desc->scale_mode));
     if (st != ONECAT_OK) return st;
   }
   return ONECAT_OK;
@@ -921,8 +1027,8 @@ OnecatStatus moe_latent_forward_dispatch(const OnecatMoeMxfp4LatentDesc* desc,
 
 }  // namespace
 
-extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
-    const OnecatMoeMxfp4LatentDesc* desc, OnecatStream stream) {
+static OnecatStatus latent_forward(const OnecatMoeMxfp4LatentDesc* desc,
+                                   const int32_t* drops, OnecatStream stream) {
   if (desc == nullptr) {
     onecat::detail::set_last_error(
         "onecat_moe_mxfp4_qpn_latent_forward: null desc");
@@ -937,10 +1043,21 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
         "(requires H%64==0 and I%64==0)");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (desc->scale_mode != 0 && desc->scale_mode != 1) {
+  const bool xpp = desc->scale_mode >= 4 && desc->scale_mode <= 6;
+  if (desc->scale_mode >= 5 && desc->num_tokens > 4096) {
+    onecat::detail::set_last_error("scale_mode 5 and 6 require at most 4096 rows");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (xpp && (desc->hidden_size != 768 || desc->intermediate_size != 1024 ||
+              desc->top_k != 10 || desc->num_experts != 512)) {
+    onecat::detail::set_last_error("XPP requires H=768, I=1024, 10 of 512 experts");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (!xpp && (desc->scale_mode < 0 || desc->scale_mode > 2)) {
     onecat::detail::set_last_error(
         "onecat_moe_mxfp4_qpn_latent_forward: unsupported scale_mode "
-        "(expected 0=MXFP4_E8M0_32 or 1=NVFP4_FP8_16)");
+        "(0=MXFP4, 1=NVFP4, 2=MXFP4 shared scale, 4=XPP, 5=XPP two strips, "
+        "6=both multiplies in one block)");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) {
@@ -983,7 +1100,7 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
         "onecat_moe_mxfp4_qpn_latent_forward: invalid fused router args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (desc->scale_mode == 0 &&
+  if (desc->scale_mode != 1 &&
       (desc->w1_gscales == nullptr || desc->w2_gscales == nullptr)) {
     onecat::detail::set_last_error(
         "onecat_moe_mxfp4_qpn_latent_forward: null gscales in MXFP4 mode");
@@ -997,14 +1114,40 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
-  if (desc->scale_mode == 0) {
+  if (xpp && desc->num_tokens > kDecodeMaxTokens) {
     if (desc->out_fp32) {
-      return moe_latent_forward_dispatch<false, true>(desc, cu_stream);
+      return moe_latent_forward_dispatch<false, true, true, true>(desc, cu_stream, nullptr);
     }
-    return moe_latent_forward_dispatch<false, false>(desc, cu_stream);
+    return moe_latent_forward_dispatch<false, false, true, true>(desc, cu_stream, nullptr);
+  }
+  if (desc->scale_mode == 2 && desc->num_tokens > kDecodeMaxTokens) {
+    if (desc->out_fp32) {
+      return moe_latent_forward_dispatch<false, true, true>(desc, cu_stream, nullptr);
+    }
+    return moe_latent_forward_dispatch<false, false, true>(desc, cu_stream, nullptr);
+  }
+  if (desc->scale_mode != 1) {
+    if (desc->out_fp32) {
+      return moe_latent_forward_dispatch<false, true>(desc, cu_stream, drops);
+    }
+    return moe_latent_forward_dispatch<false, false>(desc, cu_stream, drops);
   }
   if (desc->out_fp32) {
-    return moe_latent_forward_dispatch<true, true>(desc, cu_stream);
+    return moe_latent_forward_dispatch<true, true>(desc, cu_stream, drops);
   }
-  return moe_latent_forward_dispatch<true, false>(desc, cu_stream);
+  return moe_latent_forward_dispatch<true, false>(desc, cu_stream, drops);
+}
+
+extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
+    const OnecatMoeMxfp4LatentDesc* desc, OnecatStream stream) {
+  return latent_forward(desc, nullptr, stream);
+}
+
+extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_prefix(
+    const OnecatMoeMxfp4LatentDesc* desc, const int32_t* drops, OnecatStream stream) {
+  if (!desc || !drops || !desc->router_logits_fp32 || desc->num_tokens > 4) {
+    onecat::detail::set_last_error("prefix requires fused router and at most four rows");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return latent_forward(desc, drops, stream);
 }

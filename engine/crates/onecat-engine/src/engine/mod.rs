@@ -16,6 +16,7 @@ mod prefix_state_reuse_tests;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
+mod shared_noise;
 mod submit;
 pub use lora::LoraAdapter;
 mod single_node;
@@ -443,6 +444,7 @@ impl OnecatEngine {
                 gdn_host_bytes_per_slot,
             )
             .with_l2_state_cache(l2_state_slots)
+            .with_kstop(matches!(plan.live_rows, Some(onecat_plan::LiveRows::KStop)))
             .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
             .with_decode_frontier_checkpoints(decode_frontier)
             .with_captured_spec_ks(captured_spec_ks);

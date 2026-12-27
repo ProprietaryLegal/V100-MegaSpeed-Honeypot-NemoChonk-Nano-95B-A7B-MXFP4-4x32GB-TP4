@@ -4,6 +4,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "fp8_gemm_common.cuh"
+#include "onecat/ops_draft_head.h"
 #include <atomic>
 
 namespace {
@@ -1194,13 +1195,41 @@ __global__ __launch_bounds__(256, 4) void lm_head_int4_qpn4_certify_stage2_kerne
 
 #include "fp8_lm_head_generic.cuh"
 
+// A warp projects a single coordinate of one post-norm draft token. The
+// original input remains live for the uncompressed finalist dot products.
+__global__ __launch_bounds__(256, 3) void m5_project_draft_kernel(
+    const uint4* __restrict__ input, const uint4* __restrict__ matrix,
+    half* __restrict__ projected, int width) {
+  const int row = blockIdx.y;
+  const int col = blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  constexpr int stride = 3072 / 8;
+  float sum[4] = {};
+#pragma unroll 3
+  for (int j = lane; j < stride; j += 32) {
+    const uint4 a = __ldg(input + row * stride + j);
+    const uint4 w = __ldcs(matrix + col * stride + j);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const auto x = __half22float2(reinterpret_cast<const half2*>(&a)[p]);
+      const auto y = __half22float2(reinterpret_cast<const half2*>(&w)[p]);
+      sum[p] = fmaf(x.y, y.y, fmaf(x.x, y.x, sum[p]));
+    }
+  }
+  float v = (sum[0] + sum[1]) + (sum[2] + sum[3]);
+#pragma unroll
+  for (int step = 16; step; step >>= 1)
+    v += __shfl_down_sync(0xffffffffu, v, step);
+  if (!lane) projected[row * width + col] = __float2half_rn(v);
+}
+
 #undef FP16_MMA_8N8K4
 
 template <bool kInt4, bool kTop2>
 OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
                                   bool hot_mode, bool certify_mode,
                                   int32_t top_k, const char* fn_name,
-                                  OnecatStream stream) {
+                                  OnecatStream stream, half* scores = nullptr) {
   if (desc == nullptr) {
     onecat::detail::set_last_error(fn_name);
     return ONECAT_ERR_INVALID_ARG;
@@ -1284,7 +1313,10 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
     } else {
       if constexpr (kInt4) {
         const bool aligned16 = ((reinterpret_cast<uintptr_t>(ah) & 15u) == 0u);
-        if (m <= 8 || !aligned16) {
+        if (scores) {
+          lm_head_int4_qpn4_generic_stage1_kernel<1, true, true>
+              <<<kQpn8LmGridX, 256, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff, scores);
+        } else if (m <= 8 || !aligned16) {
           const unsigned int gy = static_cast<unsigned int>((m + 7) / 8);
           lm_head_int4_qpn4_generic_stage1_kernel<1, kTop2><<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
         } else if (m <= 16) {
@@ -1377,6 +1409,43 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
 
 }  // namespace
 
+extern "C" OnecatStatus onecat_lm_head_m5_projected(
+    const OnecatLmHeadQpnDesc* desc, const void* projection, void* projected,
+    int32_t width, OnecatStream stream) {
+  constexpr const char* name = "onecat_lm_head_m5_projected";
+  if (!desc || !projection || !projected || !desc->input || !desc->codes ||
+      !desc->scales_f16 || !desc->fp16_weight || !desc->out_vals ||
+      !desc->out_ids || desc->m < 1 || desc->m > 12 || desc->n != 65536 ||
+      desc->k != 3072 ||
+      (desc->unpadded_vocab_size != 0 && desc->unpadded_vocab_size != 262144) ||
+      desc->vocab_offset < 0 || desc->vocab_offset > 196608 ||
+      desc->vocab_offset % 65536 || width < 128 || width > 3072 || width % 128) {
+    onecat::detail::set_last_error(name);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice guard(onecat::detail::unwrap_stream_device(stream));
+  if (guard.err != cudaSuccess) return onecat::detail::check_cuda(guard.err, name);
+  auto st = onecat::detail::unwrap_stream(stream);
+  const int m = desc->m, n = desc->n, base = desc->vocab_offset;
+  auto* y = static_cast<half*>(projected);
+  m5_project_draft_kernel<<<dim3(width / 8, m), 256, 0, st>>>(
+      static_cast<const uint4*>(desc->input),
+      static_cast<const uint4*>(projection), y, width);
+  auto status = check_kernel_launch(name);
+  if (status != ONECAT_OK) return status;
+  lm_head_int4_qpn4_generic_stage1_kernel<1, true>
+      <<<dim3(kQpn8LmGridX, (m + 7) / 8), 256, 0, st>>>(
+          static_cast<const uint8_t*>(desc->codes),
+          static_cast<const half*>(desc->scales_f16), y, n, n, m, width, base);
+  status = check_kernel_launch(name);
+  if (status != ONECAT_OK) return status;
+  lm_head_certify_generic_stage2_kernel<true, false><<<m, 256, 0, st>>>(
+      static_cast<const half*>(desc->input),
+      static_cast<const half*>(desc->fp16_weight), desc->out_vals,
+      desc->out_ids, m, n, desc->k, base, 1);
+  return check_kernel_launch(name);
+}
+
 extern "C" OnecatStatus onecat_lm_head_int8_qpn8_argmax_sm70(
     const OnecatLmHeadQpnDesc* desc, OnecatStream stream) {
   return dispatch_qpn_lm_head<false, false>(
@@ -1455,6 +1524,17 @@ extern "C" OnecatStatus onecat_qpn_gather_rows_fp16(const void* src,
       static_cast<const uint4*>(src), row_ids, static_cast<uint4*>(dst),
       num_rows, k >> 3);
   return check_kernel_launch("gather_rows_fp16_kernel");
+}
+
+extern "C" OnecatStatus onecat_lm_head_int4_qpn4_certify_scores(
+    const OnecatLmHeadQpnDesc* desc, void* scores, OnecatStream stream) {
+  if (!desc || !scores || desc->m != 1 || desc->k != 3072 || desc->n != 65536) {
+    onecat::detail::set_last_error("draft scores require one 3072 x 65536 shard");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return dispatch_qpn_lm_head<true, true>(
+      desc, false, true, 1, "onecat_lm_head_int4_qpn4_certify_scores",
+      stream, static_cast<half*>(scores));
 }
 
 extern "C" OnecatStatus onecat_lm_head_int4_qpn4_certify_fp16_sm70(

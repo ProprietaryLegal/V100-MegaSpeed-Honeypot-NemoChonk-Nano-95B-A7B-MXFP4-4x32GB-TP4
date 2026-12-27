@@ -3158,6 +3158,76 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatGemmFp16M8PackedDesc, a1_row_stride),
     ),
     (
+        "OnecatGemmFp16M8PackedDesc",
+        Some("weight_load"),
+        offset_of!(ffi::OnecatGemmFp16M8PackedDesc, weight_load),
+    ),
+    (
+        "OnecatDensePackedSpec",
+        None,
+        size_of::<ffi::OnecatDensePackedSpec>(),
+    ),
+    (
+        "OnecatDensePackedSpec",
+        Some("weights"),
+        offset_of!(ffi::OnecatDensePackedSpec, weights),
+    ),
+    (
+        "OnecatDensePackedSpec",
+        Some("scales"),
+        offset_of!(ffi::OnecatDensePackedSpec, scales),
+    ),
+    (
+        "OnecatDensePackedSpec",
+        Some("counts"),
+        offset_of!(ffi::OnecatDensePackedSpec, counts),
+    ),
+    (
+        "OnecatDensePackedSpec",
+        Some("num_srcs"),
+        offset_of!(ffi::OnecatDensePackedSpec, num_srcs),
+    ),
+    (
+        "OnecatDensePackedSpec",
+        Some("by_k"),
+        offset_of!(ffi::OnecatDensePackedSpec, by_k),
+    ),
+    (
+        "OnecatDensePackedSpec",
+        Some("n"),
+        offset_of!(ffi::OnecatDensePackedSpec, n),
+    ),
+    (
+        "OnecatDensePackedSpec",
+        Some("k"),
+        offset_of!(ffi::OnecatDensePackedSpec, k),
+    ),
+    (
+        "OnecatDensePackedSpec",
+        Some("tile"),
+        offset_of!(ffi::OnecatDensePackedSpec, tile),
+    ),
+    (
+        "OnecatDensePackedSpec",
+        Some("split_n"),
+        offset_of!(ffi::OnecatDensePackedSpec, split_n),
+    ),
+    (
+        "OnecatDensePackedSpec",
+        Some("split_k"),
+        offset_of!(ffi::OnecatDensePackedSpec, split_k),
+    ),
+    (
+        "OnecatDensePackedSpec",
+        Some("format0"),
+        offset_of!(ffi::OnecatDensePackedSpec, format0),
+    ),
+    (
+        "OnecatDensePackedSpec",
+        Some("format1"),
+        offset_of!(ffi::OnecatDensePackedSpec, format1),
+    ),
+    (
         "OnecatNvfp4QkvzBaDesc",
         None,
         size_of::<ffi::OnecatNvfp4QkvzBaDesc>(),
@@ -6449,6 +6519,356 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMtpPrepRoundDesc",
         Some("hidden_size"),
         offset_of!(ffi::OnecatMtpPrepRoundDesc, hidden_size),
+    ),
+    (
+        "OnecatSharedNoiseSeq",
+        None,
+        size_of::<ffi::OnecatSharedNoiseSeq>(),
+    ),
+    (
+        "OnecatSharedNoiseSeq",
+        Some("seed"),
+        offset_of!(ffi::OnecatSharedNoiseSeq, seed),
+    ),
+    (
+        "OnecatSharedNoiseSeq",
+        Some("temperature"),
+        offset_of!(ffi::OnecatSharedNoiseSeq, temperature),
+    ),
+    (
+        "OnecatSharedNoiseSeq",
+        Some("min_p"),
+        offset_of!(ffi::OnecatSharedNoiseSeq, min_p),
+    ),
+    (
+        "OnecatSharedNoiseSeq",
+        Some("top_p"),
+        offset_of!(ffi::OnecatSharedNoiseSeq, top_p),
+    ),
+    (
+        "OnecatSharedNoiseSeq",
+        Some("top_k"),
+        offset_of!(ffi::OnecatSharedNoiseSeq, top_k),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        None,
+        size_of::<ffi::OnecatSharedNoiseDesc>(),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("logits"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, logits),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("seqs"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, seqs),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, positions),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("peaks"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, peaks),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("all_peaks"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, all_peaks),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("boxes"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, boxes),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("all_boxes"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, all_boxes),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("cuts"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, cuts),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("out_scores"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, out_scores),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("out_ids"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, out_ids),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("num_rows"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, num_rows),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("rows_per_seq"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, rows_per_seq),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("vocab_local"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, vocab_local),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("vocab_offset"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, vocab_offset),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("shards"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, shards),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("shard"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, shard),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("place_ahead"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, place_ahead),
+    ),
+    (
+        "OnecatSharedNoiseDesc",
+        Some("counts"),
+        offset_of!(ffi::OnecatSharedNoiseDesc, counts),
+    ),
+    (
+        "OnecatDraftCheckDesc",
+        None,
+        size_of::<ffi::OnecatDraftCheckDesc>(),
+    ),
+    (
+        "OnecatDraftCheckDesc",
+        Some("rows"),
+        offset_of!(ffi::OnecatDraftCheckDesc, rows),
+    ),
+    (
+        "OnecatDraftCheckDesc",
+        Some("draft_logits"),
+        offset_of!(ffi::OnecatDraftCheckDesc, draft_logits),
+    ),
+    (
+        "OnecatDraftCheckDesc",
+        Some("draft_cuts"),
+        offset_of!(ffi::OnecatDraftCheckDesc, draft_cuts),
+    ),
+    (
+        "OnecatDraftCheckDesc",
+        Some("draft_masses"),
+        offset_of!(ffi::OnecatDraftCheckDesc, draft_masses),
+    ),
+    (
+        "OnecatDraftCheckDesc",
+        Some("drafts"),
+        offset_of!(ffi::OnecatDraftCheckDesc, drafts),
+    ),
+    (
+        "OnecatDraftCheckDesc",
+        Some("chances"),
+        offset_of!(ffi::OnecatDraftCheckDesc, chances),
+    ),
+    (
+        "OnecatDraftCheckDesc",
+        Some("all_chances"),
+        offset_of!(ffi::OnecatDraftCheckDesc, all_chances),
+    ),
+    (
+        "OnecatDraftCheckDesc",
+        Some("width"),
+        offset_of!(ffi::OnecatDraftCheckDesc, width),
+    ),
+    (
+        "OnecatDraftCheckDesc",
+        Some("steps"),
+        offset_of!(ffi::OnecatDraftCheckDesc, steps),
+    ),
+    (
+        "OnecatDraftCheckDesc",
+        Some("step"),
+        offset_of!(ffi::OnecatDraftCheckDesc, step),
+    ),
+    (
+        "OnecatWordListsConfig",
+        None,
+        size_of::<ffi::OnecatWordListsConfig>(),
+    ),
+    (
+        "OnecatWordListsConfig",
+        Some("fp16_weight"),
+        offset_of!(ffi::OnecatWordListsConfig, fp16_weight),
+    ),
+    (
+        "OnecatWordListsConfig",
+        Some("int8_codes"),
+        offset_of!(ffi::OnecatWordListsConfig, int8_codes),
+    ),
+    (
+        "OnecatWordListsConfig",
+        Some("int8_scales"),
+        offset_of!(ffi::OnecatWordListsConfig, int8_scales),
+    ),
+    (
+        "OnecatWordListsConfig",
+        Some("vocab_local"),
+        offset_of!(ffi::OnecatWordListsConfig, vocab_local),
+    ),
+    (
+        "OnecatWordListsConfig",
+        Some("vocab_offset"),
+        offset_of!(ffi::OnecatWordListsConfig, vocab_offset),
+    ),
+    (
+        "OnecatWordListsConfig",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatWordListsConfig, hidden_size),
+    ),
+    (
+        "OnecatWordListsConfig",
+        Some("rank"),
+        offset_of!(ffi::OnecatWordListsConfig, rank),
+    ),
+    (
+        "OnecatWordListsConfig",
+        Some("max_seqs"),
+        offset_of!(ffi::OnecatWordListsConfig, max_seqs),
+    ),
+    (
+        "OnecatWordListsConfig",
+        Some("max_steps"),
+        offset_of!(ffi::OnecatWordListsConfig, max_steps),
+    ),
+    (
+        "OnecatWordListsConfig",
+        Some("room"),
+        offset_of!(ffi::OnecatWordListsConfig, room),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        None,
+        size_of::<ffi::OnecatWordDraftDesc>(),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        Some("input"),
+        offset_of!(ffi::OnecatWordDraftDesc, input),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        Some("projection"),
+        offset_of!(ffi::OnecatWordDraftDesc, projection),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        Some("codes"),
+        offset_of!(ffi::OnecatWordDraftDesc, codes),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        Some("scales"),
+        offset_of!(ffi::OnecatWordDraftDesc, scales),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        Some("projected"),
+        offset_of!(ffi::OnecatWordDraftDesc, projected),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        Some("seqs"),
+        offset_of!(ffi::OnecatWordDraftDesc, seqs),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatWordDraftDesc, positions),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        Some("out"),
+        offset_of!(ffi::OnecatWordDraftDesc, out),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        Some("width"),
+        offset_of!(ffi::OnecatWordDraftDesc, width),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        Some("rows"),
+        offset_of!(ffi::OnecatWordDraftDesc, rows),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        Some("steps"),
+        offset_of!(ffi::OnecatWordDraftDesc, steps),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        Some("step"),
+        offset_of!(ffi::OnecatWordDraftDesc, step),
+    ),
+    (
+        "OnecatWordDraftDesc",
+        Some("parts"),
+        offset_of!(ffi::OnecatWordDraftDesc, parts),
+    ),
+    (
+        "OnecatWordCheckDesc",
+        None,
+        size_of::<ffi::OnecatWordCheckDesc>(),
+    ),
+    (
+        "OnecatWordCheckDesc",
+        Some("input"),
+        offset_of!(ffi::OnecatWordCheckDesc, input),
+    ),
+    (
+        "OnecatWordCheckDesc",
+        Some("seqs"),
+        offset_of!(ffi::OnecatWordCheckDesc, seqs),
+    ),
+    (
+        "OnecatWordCheckDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatWordCheckDesc, positions),
+    ),
+    (
+        "OnecatWordCheckDesc",
+        Some("drafts"),
+        offset_of!(ffi::OnecatWordCheckDesc, drafts),
+    ),
+    (
+        "OnecatWordCheckDesc",
+        Some("out"),
+        offset_of!(ffi::OnecatWordCheckDesc, out),
+    ),
+    (
+        "OnecatWordCheckDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatWordCheckDesc, num_seqs),
+    ),
+    (
+        "OnecatWordCheckDesc",
+        Some("steps"),
+        offset_of!(ffi::OnecatWordCheckDesc, steps),
+    ),
+    (
+        "OnecatWordCheckDesc",
+        Some("parts"),
+        offset_of!(ffi::OnecatWordCheckDesc, parts),
     ),
     (
         "OnecatMtpAdvanceDesc",

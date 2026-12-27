@@ -19,14 +19,14 @@ use crate::blocks::kv_budget::{
     query_live_kv_budget,
 };
 use crate::blocks::{
-    GdnPoolConfig, HybridGdnPool, LmHeadConfig, StepDeviceStaging, StepStagingConfig,
+    GdnPoolConfig, HybridGdnPool, LmHeadConfig, SharedNoise, StepDeviceStaging, StepStagingConfig,
     UnifiedLmHead, resolve_max_batch,
 };
 
 use super::moe::moe_normed_scratch_bytes;
 use super::types::{
     Mistral5DsaKvLayer, Mistral5DsaKvPool, Mistral5MtpState, Mistral5RuntimeAlloc, Mistral5Scratch,
-    Mistral5ScratchCfg, Mistral5Weights,
+    Mistral5ScratchCfg, Mistral5Weights, MtpDraw,
 };
 use super::vision::MISTRAL5_VISION_SCRATCH_RESERVE_BYTES;
 use super::{compute_warmup_vram_reserve, qpn8_qpn4_bytes};
@@ -380,12 +380,6 @@ fn alloc_dsa_kv_layer(
     })
 }
 
-#[inline]
-fn resolve_local_kv_heads(cfg: &ModelConfig, tp: usize) -> usize {
-    let kv = cfg.num_key_value_heads;
-    if kv >= tp { kv / tp } else { kv }.max(1)
-}
-
 pub(super) fn alloc_mistral5_scratch(
     sess: &Session,
     c: &Mistral5ScratchCfg,
@@ -407,6 +401,8 @@ pub(super) fn alloc_mistral5_scratch(
     let dm = dcp > 1;
     let dsa_peer_bytes = (mt * q_dim * 2).next_multiple_of(16) + (mt * lq * 4).next_multiple_of(16);
     Ok(Mistral5Scratch {
+        beside: None,
+        row_beside: None,
         d_hidden: b(mt * h * 2)?,
         d_streams: z(mt * ws * h * 2)?,
         d_norm1: b(mt * h * 2)?,
@@ -415,6 +411,7 @@ pub(super) fn alloc_mistral5_scratch(
         d_update_tmp: b(mt * h * 2)?,
         d_qkv_gate: b(mt * (gdp_conv_dim + gdp_out + lv * (1 + gdp_r)).next_multiple_of(32) * 2)?,
         d_conv_scratch: b(mt * gdp_conv_dim * 2)?,
+        d_gdp_done: c.gdp_single.then(|| z(3 * lv * 4)).transpose()?,
         d_gdp_out: b(mt * gdp_out * 2)?,
         d_o_f32: b(mt * gdp_out.max(q_dim) * 4)?,
         d_dsa_qkv: b(mt * (q_dim + 2 * kv_dim) * 2)?,
@@ -448,17 +445,24 @@ pub(super) fn alloc_mistral5_scratch(
 
 fn alloc_mtp_state(
     sess: &Session,
+    rank: usize,
     dims: [usize; 6],
+    vocab_local: usize,
+    mode: Option<onecat_plan::LiveRows>,
     stream: OnecatStream,
 ) -> Result<Mistral5MtpState> {
     let [h, mt, usable_gdn, steps, mb, bt_rows] = dims;
     let (slots, v_toks) = (usable_gdn + 2, mb * (steps + 1));
-    let draft_out_cap = (mb * steps).max(1);
+    let draft_out_cap = (mb * steps).max(1) + usize::from(mode.is_some());
     let round_out_len = draft_out_cap + v_toks;
     let (r_cap, s_cap) = (v_toks * 8 + mb * 8 + 16, v_toks * 2 + mb * 4 + 16);
     let b = |n: usize| sess.alloc_buffer(n);
     let z = |n: usize| sess.alloc_zeroed(n, stream);
+    let var = |name: &str| std::env::var(name).ok();
+    let rounds = shared_noise_switch(var("ONECAT_M5_SHARED_NOISE").as_deref())?;
+    let wants_lists = word_lists_switch(var("ONECAT_M5_SAMPLED").as_deref(), rounds)?;
     Ok(Mistral5MtpState {
+        live: super::live_rows::Live::allocate(sess, mode, slots, stream)?,
         steps,
         max_batch: mb,
         capture_k: steps,
@@ -469,6 +473,7 @@ fn alloc_mtp_state(
         d_res: b(mt * h * 2)?,
         d_draft_h_in: z(mb * h * 2)?,
         d_draft_h_out: z(mb * h * 2)?,
+        draft_recorder: super::record::DraftRecorder::open(sess, h, rank)?,
         d_verify_hidden: b(v_toks * h * 2)?,
         d_draft_tokens_in: z(mb * 4)?,
         draft_out_cap,
@@ -490,7 +495,53 @@ fn alloc_mtp_state(
         last_t2s_key: None,
         stochastic: None,
         last_draft_dist: None,
+        wants_lists,
+        sampled_lists: None,
+        shared_noise: match rounds {
+            SampledRounds::OnHost => None,
+            SampledRounds::SharedNoise => Some(SharedNoise::new(sess, mb, v_toks)?),
+            SampledRounds::CheckedDrafts => {
+                Some(SharedNoise::new(sess, mb, v_toks)?.with_checked_drafts(
+                    sess,
+                    steps,
+                    vocab_local,
+                )?)
+            }
+        },
+        round_draw: MtpDraw::Best,
+        capture_draw: MtpDraw::Best,
     })
+}
+
+/// Where the tokens of a sampled speculative round are drawn, and how its drafts are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SampledRounds {
+    OnHost,
+    SharedNoise,
+    CheckedDrafts,
+}
+
+/// `ONECAT_M5_SHARED_NOISE`: unset or `0` is off, `1` draws drafts and tokens with one noise, `2` gives the drafts noise
+/// of their own and keeps them by their chances.
+pub(super) fn shared_noise_switch(value: Option<&str>) -> Result<SampledRounds> {
+    match value {
+        None | Some("0") => Ok(SampledRounds::OnHost),
+        Some("1") => Ok(SampledRounds::SharedNoise),
+        Some("2") => Ok(SampledRounds::CheckedDrafts),
+        Some(other) => bail!("ONECAT_M5_SHARED_NOISE is '{other}': 0, 1 or 2"),
+    }
+}
+
+/// `ONECAT_M5_SAMPLED`: unset or `0` is off, `1` keeps sampled rounds on the cards with laws held as lists of words.
+pub(super) fn word_lists_switch(value: Option<&str>, others: SampledRounds) -> Result<bool> {
+    match (value, others) {
+        (None | Some("0"), _) => Ok(false),
+        (Some("1"), SampledRounds::OnHost) => Ok(true),
+        (Some("1"), _) => {
+            bail!("ONECAT_M5_SAMPLED and ONECAT_M5_SHARED_NOISE are two ways for the same rounds")
+        }
+        (Some(other), _) => bail!("ONECAT_M5_SAMPLED is '{other}': 0 or 1"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -514,7 +565,7 @@ pub(super) fn alloc_mistral5_runtime(
     let (dcp_size, dcp_rank) = (plan.dcp_size.max(1).min(tp_size), plan.dcp_rank(rank));
     let total_vram = device_query(sess.device_id())?.total_vram_bytes;
     let mtp_steps = if has_mtp {
-        plan.mtp_steps.clamp(1, 3)
+        super::kstop::reserved_steps(plan)
     } else {
         0
     };
@@ -537,7 +588,8 @@ pub(super) fn alloc_mistral5_runtime(
     let gdp_r = model_cfg.gdp_householder_rank.max(1);
     let gdp_k = model_cfg.linear_conv_kernel_dim.max(1);
     let gdp_conv_dim = lk * gdp_kd * (1 + gdp_r) + lv * gdp_r * gdp_vd;
-    let lkv = resolve_local_kv_heads(model_cfg, tp_size);
+    let kv = model_cfg.num_key_value_heads;
+    let lkv = if kv >= tp_size { kv / tp_size } else { kv }.max(1);
     let (head_dim, dsa_hd) = (model_cfg.head_dim.max(1), model_cfg.dsa_head_dim.max(64));
 
     let mut lm_head = UnifiedLmHead::new(
@@ -582,6 +634,7 @@ pub(super) fn alloc_mistral5_runtime(
             gdp_conv_dim,
         ],
         lkv,
+        plan.kernels.gdp_single,
     );
     let scratch = alloc_mistral5_scratch(sess, &sc_cfg, stream)?;
 
@@ -756,7 +809,10 @@ pub(super) fn alloc_mistral5_runtime(
         max_batch,
     ];
     let mtp = has_mtp
-        .then(|| alloc_mtp_state(sess, mtp_dims, stream))
+        .then(|| {
+            let words = weights.vocab_local.max(0) as usize;
+            alloc_mtp_state(sess, rank, mtp_dims, words, plan.live_rows, stream)
+        })
         .transpose()?;
 
     ops_mem::stream_sync(stream)?;

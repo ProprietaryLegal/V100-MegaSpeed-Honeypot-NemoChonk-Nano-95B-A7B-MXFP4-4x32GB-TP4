@@ -13,6 +13,7 @@ mod dp_commit;
 pub mod dp_coordinator;
 pub mod dp_policy;
 mod dp_step_builder;
+mod kstop;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
@@ -313,6 +314,7 @@ pub struct ContinuousScheduler {
     pub(super) mtp_steps: usize,
     pub(super) mtp_max_batch: usize,
     pub(super) adaptive_spec: AdaptiveSpecController,
+    pub(super) kstop: bool,
     pending_cost: Option<spec_cost::PendingCost>,
     policy: policy::StepBudgetController,
     pub(super) uses_physical_kv_positions: bool,
@@ -397,6 +399,7 @@ impl ContinuousScheduler {
             mtp_steps,
             mtp_max_batch,
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
+            kstop: false,
             pending_cost: None,
             policy: policy::StepBudgetController::default(),
             uses_physical_kv_positions: false,
@@ -484,6 +487,14 @@ impl ContinuousScheduler {
             HybridCheckpointLevelKind::Chunked => HybridCheckpointLevel::Chunked,
         };
         self.short_prompt_chunking = cfg.short_prompt_chunking;
+        self.policy
+            .set_decode_rounds_per_chunk(cfg.decode_rounds_per_chunk);
+        if cfg.decode_rounds_per_chunk.get() > 1 {
+            tracing::info!(
+                rounds = cfg.decode_rounds_per_chunk.get(),
+                "decode rounds after each prefill chunk while another request is generating"
+            );
+        }
         self = self
             .with_radix_eviction_policy(evict)
             .with_hybrid_checkpoint_level(level);
@@ -1337,6 +1348,8 @@ pub(super) fn pack_block_tables(rows: &[Vec<i32>], max_blocks: usize) -> Vec<i32
     flat
 }
 
+#[cfg(test)]
+mod decode_rounds_tests;
 #[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]
