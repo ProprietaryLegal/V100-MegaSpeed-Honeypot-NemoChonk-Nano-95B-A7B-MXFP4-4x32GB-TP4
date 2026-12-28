@@ -1,6 +1,6 @@
-# V100 Mega Speed Honeypot V-4
+# V100 Megaspeed Honeypot V-4
 
-![V100 Mega Speed Honeypot V-4, Mistral 5 Nano (NemoChonk 95B) on four V100s: it reads 15,271 tokens a second, writes 321 in one chat and 1,552 in 24, and begins to answer a next turn after 0.13 seconds](docs/img/banner.png)
+![V100 Megaspeed Honeypot V-4, Mistral 5 Nano (NemoChonk 95B) on four V100s: it reads 15,271 tokens a second, writes 321 in one chat and 1,552 in 24, and begins to answer a next turn after 0.13 seconds](docs/img/banner.png)
 
 **NemoChonk-Nano 95B on four Tesla V100s from 2018** · Nick Mermiges, Esq., [PLI Labs](https://proprietarylegal.com/labs.html)
 
