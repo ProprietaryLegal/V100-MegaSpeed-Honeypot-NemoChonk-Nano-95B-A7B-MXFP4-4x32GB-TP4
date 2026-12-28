@@ -1,5 +1,9 @@
 # Changes
 
+## December 28, 2026: new name
+
+This build is now the **V100 Mega Speed Honeypot V-4**; the number is the number of cards. GitHub leads old links and old clones to the new address. The code and the settings are the same.
+
 ## December 27, 2026, first release
 
 - 1CatRT at `dda0dd0ef4` with our prompt and writing kernels. [docs/kernels.md](docs/kernels.md) lists each with its switch, its gain and its file.

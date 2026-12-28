@@ -1,6 +1,10 @@
-# V100 Mega Speed Honeypot
+# V100 Mega Speed Honeypot V-4
+
+![V100 Mega Speed Honeypot V-4, Mistral 5 Nano (NemoChonk 95B) on four V100s: it reads 15,271 tokens a second, writes 321 in one chat and 1,552 in 24, and begins to answer a next turn after 0.13 seconds](docs/img/banner.png)
 
 **NemoChonk-Nano 95B on four Tesla V100s from 2018** · Nick Mermiges, Esq., [PLI Labs](https://proprietarylegal.com/labs.html)
+
+The number is the number of cards. Until December 28, 2026 its name had no number. Old links lead here.
 
 **Up to 15,300 tokens a second reading a prompt. 270 to 380 writing in one chat. 1,550 across 24 chats.** One board of four 32 GB cards, held at 200 W each.
 
@@ -20,7 +24,7 @@ This is [Mistral 5 Nano "NemoChonk" 95B](https://huggingface.co/mistralai/NemoCh
 You need Linux on x86-64, four Tesla V100 with 32 GB that are all linked by NVLink, 32 GB of free memory, 130 GB of disk, NVIDIA driver 525 to 580, the CUDA 12.8 toolkit, CMake, Ninja, g++ and Rust.
 
 ```bash
-git clone https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-NemoChonk-Nano-95B-A7B-MXFP4-4x32GB-TP4.git honeypot
+git clone https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-V-4-NemoChonk-Nano-95B-A7B-MXFP4-4x32GB-TP4.git honeypot
 cd honeypot
 scripts/install.sh
 ```
