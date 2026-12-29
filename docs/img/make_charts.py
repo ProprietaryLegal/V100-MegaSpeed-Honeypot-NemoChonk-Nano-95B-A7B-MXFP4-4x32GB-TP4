@@ -23,10 +23,9 @@ class Theme(NamedTuple):
     base: str
 
 
-THEMES = {
-    "light": Theme("#fcfcfb", "#1a1a19", "#575954", "#e3e3df", "#d95728", "#a4a7a0"),
-    "dark": Theme("#1a1a19", "#fcfcfb", "#c2c3bc", "#424541", "#ff8754", "#7c7f78"),
-}
+# PLI Labs' maize and blue, the same on a light and on a dark page
+MAIZE_AND_BLUE = Theme("#00274c", "#ffffff", "#b9cbe0", "#1f4b7a", "#ffcb05", "#6e93ba")
+THEMES = {"light": MAIZE_AND_BLUE, "dark": MAIZE_AND_BLUE}
 KINDS = ("prose", "law", "code", "reasoning")
 
 
@@ -75,6 +74,11 @@ class Chart:
     def line(self, x: float, y: float, x2: float, y2: float, color: str = "", width: float = 1) -> None:
         self.out.append(f'<path d="M{x:.1f} {y:.1f} L{x2:.1f} {y2:.1f}" stroke="{color or self.c.grid}" stroke-width="{width}" fill="none"/>')
 
+    def mark(self, x: float, y: float, y2: float) -> None:
+        """A light line with a dark edge: seen on a bar and beside it."""
+        self.line(x, y, x, y2, self.c.paper, 6)
+        self.line(x, y, x, y2, self.c.ink, 2)
+
     def key(self, x: float, y: float, ours: str = "This build") -> None:
         self.bar(x, y - 10, 14, 10, self.c.ours)
         self.text(x + 21, y, ours, bold=True)
@@ -109,7 +113,7 @@ def writing(theme: Theme, width: int, ours: Figures, base: Figures) -> Chart:
     c = Chart(theme, width, 78 + panel * (1 if wide else 2), "Writing in one chat, tokens a second", "Tokens a second by kind of text, length of the chat and temperature. A mark on each bar is 1CatRT v2.1.0 on the same four cards.")
     c.bar(24, 52, 14, 10, theme.ours)
     c.text(45, 62, "This build", bold=True)
-    c.line(152, 48, 152, 66, theme.ink, 2)
+    c.mark(152, 48, 66)
     c.text(162, 62, BASE, muted=True)
     top = max(f.mean(f"write {k} {n} {t}", "write_per_s") for k in KINDS for n in contexts for t in (0, 1) for f in (ours, base))
     span = (width - 48 - 28) / 2 if wide else width - 48
@@ -125,7 +129,7 @@ def writing(theme: Theme, width: int, ours: Figures, base: Figures) -> Chart:
                 yy = y + j * row
                 c.text(left - 8, yy + 12, short(ours.mean(f"write {kind} {n} {t}", "prompt_tokens")), 12, muted=True, anchor="end")
                 c.bar(left, yy, room * speed / top, 15, theme.ours)
-                c.line(left + room * before / top, yy - 1, left + room * before / top, yy + 16, theme.ink, 2)
+                c.mark(left + room * before / top, yy - 1, yy + 16)
                 c.text(left + room * max(speed, before) / top + 7, yy + 12, f"{speed:.0f}", 13, bold=True)
     return c
 
