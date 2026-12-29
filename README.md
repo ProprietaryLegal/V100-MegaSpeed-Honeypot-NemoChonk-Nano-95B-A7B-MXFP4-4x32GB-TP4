@@ -1,4 +1,4 @@
-# V100 Megaspeed Honeypot V-4
+# V100 Megaspeed Honeypot V-4: Mistral 5 Nano (NemoChonk 95B)
 
 ![V100 Megaspeed Honeypot V-4, Mistral 5 Nano (NemoChonk 95B) on four V100s: it reads 15,271 tokens a second, writes 324 on code in one chat and 1,583 in 24, and begins to answer a next turn after 0.13 seconds](docs/img/banner.png)
 
@@ -139,7 +139,7 @@ After 300 public texts of 60 to 10,603 tokens, this build and 1CatRT v2.1.0 name
 
 ## Limits
 
-- One machine, one night. We have not run it on other V100 boards.
+- One machine, December 27 and 29, 2026. We have not run it on other V100 boards.
 - Dense matrices are multiplied in 16 bits, attention history is 16-bit, experts are Mistral's MXFP4. Nothing is rounded further than in 1CatRT.
 - The model is a preview, and we did not test its answers for quality.
 - There is no login and no TLS. It listens on this machine only, unless you set `HOST`.
