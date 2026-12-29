@@ -1,6 +1,6 @@
 # V100 Megaspeed Honeypot V-4
 
-![V100 Megaspeed Honeypot V-4, Mistral 5 Nano (NemoChonk 95B) on four V100s: it reads 15,271 tokens a second, writes 321 in one chat and 1,552 in 24, and begins to answer a next turn after 0.13 seconds](docs/img/banner.png)
+![V100 Megaspeed Honeypot V-4, Mistral 5 Nano (NemoChonk 95B) on four V100s: it reads 15,271 tokens a second, writes 324 on code in one chat and 1,583 in 24, and begins to answer a next turn after 0.13 seconds](docs/img/banner.png)
 
 **NemoChonk-Nano 95B on four Tesla V100s from 2018** · Nick Mermiges, Esq., [PLI Labs](https://proprietarylegal.com/labs.html)
 
@@ -116,7 +116,15 @@ Each has 8,000 tokens before it writes.
 | 16 | **1,349** | 78 | 1,294 | +4 % |
 | 24 | **1,552** | 61 | 1,217 | +28 % |
 
+They write prose, law, code and reasoning by turns.
+
 </details>
+
+When all of them write code, at temperature 0 (December 29, 2026):
+
+| Chats at once | 1 | 2 | 4 | 8 | 16 | 24 |
+|---|---:|---:|---:|---:|---:|---:|
+| Tokens a second together | 314 | 533 | 772 | 1,064 | 1,404 | **1,583** |
 
 ### The next turn of a long chat
 

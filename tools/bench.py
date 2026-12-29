@@ -7,6 +7,7 @@
   --reads 1000,16000,61000,128000    cold reads, tokens            --contexts 1000,61000,128000   lengths at which it writes
   --turns 900,4200 --turn-context 128000                           --kinds prose,law,code,reasoning
   --chats 1,2,4,8,16,24 --chat-context 8000                        --answer 400                   tokens an answer
+  --chat-kinds prose,law,code,reasoning   what several chats write, by turns; "--chat-kinds code": all of them code
   --passes 2                         the second pass in the opposite order, so that a slow drift shows as spread, not as a result
   --smi nvidia-smi                   "" = no card data (or a command that answers the same query)
 
@@ -142,7 +143,7 @@ class Bench:
         return {"prompt_tokens": r.prompt_tokens, **self.written(r, after - before if before is not None and after is not None else None)}
 
     def together(self, n: int) -> dict:
-        kinds = list(ASK)
+        kinds = self.a.chat_kinds
         chats = [self.documents(self.a.chat_context, ASK[kinds[i % len(kinds)]]) for i in range(n)]
         for c in chats:   # read beforehand, so that they write at the same time
             self.server.ask(c, 1)
@@ -180,7 +181,7 @@ class Bench:
         if not quiet():
             print(f"{a.quiet_file} is not there: pause the other work first, then make that file")
             return 75
-        about = {"model": self.server.model, "begun": utc(), "quiet": a.quiet_file is not None, "passes": a.passes, "answer": a.answer, "turn_context": a.turn_context, "chat_context": a.chat_context, "words": a.words}
+        about = {"model": self.server.model, "begun": utc(), "quiet": a.quiet_file is not None, "passes": a.passes, "answer": a.answer, "turn_context": a.turn_context, "chat_context": a.chat_context, "chat_kinds": a.chat_kinds, "words": a.words}
         if not (a.out / "about.json").exists():
             write_whole(a.out / "about.json", json.dumps(about, indent=1) + "\n")
         todo = [(p, name, act) for p in range(1, a.passes + 1) for name, act in (self.plan() if p % 2 else self.plan()[::-1])]
@@ -252,7 +253,7 @@ def summary(out: Path) -> int:
     if body := table("write", ["text", "chat, tokens", "", "tokens a second", "ms a round", "tokens kept a round"], lambda n: [n.split()[1], count(n, "prompt_tokens"), "greedy" if n.endswith(" 0") else "temperature 1", cell(n, "write_per_s"), cell(n, "ms_a_round"), cell(n, "kept_a_round")]):
         text += [f"## Writing, one request, {about['answer']} tokens", "", *body]
     if body := table("together", ["chats at once", "tokens a second in sum", "slowest chat", "fastest chat"], lambda n: [n.split()[1], cell(n, "write_per_s"), cell(n, "slowest_per_s"), cell(n, "fastest_per_s")]):
-        text += [f"## Several chats writing at once, {about['chat_context']:,} tokens each", "", *body]
+        text += [f"## Several chats writing at once, {about['chat_context']:,} tokens each: {', '.join(about.get('chat_kinds', ASK))}{' by turns' if len(about.get('chat_kinds', ASK)) > 1 else ''}", "", *body]
     if not all(r.get("tells_cached", True) for r in rows):
         text += ["The server does not say how many tokens of a request it had in its cache. The reads are cold all the same: each text began with a line that no request had before. Whether a turn found its chat in the cache was not seen.", ""]
     wanted = about["passes"]
@@ -287,6 +288,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--turn-context", type=int, default=128000)
     p.add_argument("--contexts", type=whole, default=[1000, 61000, 128000])
     p.add_argument("--kinds", type=lambda s: s.split(","), default=list(ASK))
+    p.add_argument("--chat-kinds", type=lambda s: s.split(","), default=list(ASK))
     p.add_argument("--chats", type=whole, default=[1, 2, 4, 8, 16, 24])
     p.add_argument("--chat-context", type=int, default=8000)
     p.add_argument("--answer", type=int, default=400)
@@ -295,7 +297,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--rounds-metric", default="onecat_spec_decode_rounds_total")
     p.add_argument("--words", default="", help="hardware, power, clocks, build: one sentence for the head of the summary")
     a = p.parse_args(argv[1:])
-    if unknown := set(a.kinds) - set(ASK):
+    if unknown := {*a.kinds, *a.chat_kinds} - set(ASK):
         p.error(f"kinds are {', '.join(ASK)}; not {min(unknown)}")
     return Bench(a).run()
 
