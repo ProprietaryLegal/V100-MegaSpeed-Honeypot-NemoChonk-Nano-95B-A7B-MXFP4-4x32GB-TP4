@@ -15,5 +15,6 @@ if [[ "${1:-}" != --verify ]]; then
     done < config/model.sha256
 fi
 echo 'Checking the files (a minute or two).'
-(cd "$MODEL_DIR" && sha256sum --quiet -c "$ROOT/config/model.sha256")
+(cd "$MODEL_DIR" && sha256sum --quiet -c "$ROOT/config/model.sha256") ||
+    { echo "A file in $MODEL_DIR is not the published one (named above). Delete that file and run scripts/model.sh again." >&2; exit 1; }
 echo "The model is complete in $MODEL_DIR."

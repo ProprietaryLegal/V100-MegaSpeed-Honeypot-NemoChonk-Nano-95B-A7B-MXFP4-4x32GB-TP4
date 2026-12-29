@@ -8,5 +8,6 @@ if [[ "${1:-}" == --cards ]]; then
     cmake --build "$BUILD_DIR/cpp" --target "${tests[@]}" -j "$JOBS"
     for t in "${tests[@]}"; do echo "== $t"; "$BUILD_DIR/cpp/$t"; done
 else
+    python3 -I -B tools/test_model.py
     CUDA_VISIBLE_DEVICES= ONECAT_BACKEND_LIB_DIR="$BUILD_DIR/cpp" cargo test --manifest-path engine/crates/Cargo.toml --locked -p onecat-sys -p onecat-ops -p onecat-models -p onecat-plan -p onecat-engine -j "$JOBS"
 fi
