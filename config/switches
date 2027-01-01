@@ -1,4 +1,4 @@
-# Our kernels, as the measured build runs them. scripts/start.sh reads this file. Take a line out and the engine uses 1Cat's own path.
+# Our kernels, as the measured build runs them. scripts/start.sh reads this file. Take a line out and the engine takes the path it came with.
 # What each one does, where it lies and what it gained: docs/kernels.md.
 # Reading a prompt
 ONECAT_M5_OWN_COLS=1      latent sum of a chunk: each card keeps only its own columns

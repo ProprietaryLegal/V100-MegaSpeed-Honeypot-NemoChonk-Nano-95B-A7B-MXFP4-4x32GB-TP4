@@ -1,6 +1,6 @@
 # What is left to do
 
-Sizes are estimates from parts measured alone, for a chunk of 4,096 prompt tokens (about 280 ms) or a round of one chat (about 7 ms), unless a line says otherwise.
+Sizes are estimates from parts measured alone, for a chunk of 4,096 prompt tokens (about 280 ms) or a round of one chat (about 7 ms), unless a line says otherwise. "The base" is the server underneath ([whose](README.md#credits-and-licence)); #2277, #2274 and #2279 are pull requests there.
 
 ## Reading
 
@@ -19,13 +19,13 @@ Sizes are estimates from parts measured alone, for a chunk of 4,096 prompt token
 - **Drafts drawn a little sharper or flatter than the request asks.** The law of the answer stays exact with any draft law; the right shape would keep more drafts. Not sized: it needs recorded states of the drafter and the model at the same places. `word_lists.cu`.
 - **The check of many chats.** With 12 chats, drawing drafts and checking them takes 1.7 ms a round, 1.2 of it the INT8 pass over 48 rows. `word_lists.cu`, `rough_check_kernel`.
 - **Fewer launches in the check.** 10 to 25 µs a round.
-- **The choice of experts with one warp a row**, from [#2277](https://github.com/1CatAI/1CatRT/pull/2277) by [Jozkah](https://github.com/Jozkah): 2 to 4 % less a round with 2 to 8 chats by the figures there. Not tried with our kernels.
-- **Drafts copied from the chat itself**, for answers that quote. 1CatRT does it for other models.
+- **The choice of experts with one warp a row**, from #2277 by [Jozkah](https://github.com/Jozkah): 2 to 4 % less a round with 2 to 8 chats by the figures there. Not tried with our kernels.
+- **Drafts copied from the chat itself**, for answers that quote. The base does it for other models.
 - **8-bit instead of 16-bit attention history.** Half the memory for the same context. Its speed has to be measured here.
 
 ## Server
 
-- **An error on one card leaves the other three waiting.** The other ranks stand in the cancel gate until the server is ended. As in 1CatRT.
+- **An error on one card leaves the other three waiting.** The other ranks stand in the cancel gate until the server is ended. As in the base.
 - **The plan the server prints counts too little memory.** It leaves out the row copies (2.65 GB a card) and more. `scripts/start.sh` therefore sets the share of the memory itself and warns when no room is left for saved chats.
-- **1CatRT's newest main.** We are 34 commits after v2.1.0. Twelve more came on December 27, with better handling of pictures under little memory.
-- **More room for chats, from open work of [Jozkah](https://github.com/Jozkah).** [#2274](https://github.com/1CatAI/1CatRT/pull/2274) keeps the dense matrices once instead of twice and [#2279](https://github.com/1CatAI/1CatRT/pull/2279) one embedding table for all cards. By the figures there, with 8-bit attention history, that is 0.8 and 1 million tokens more. Not tried with our kernels.
+- **The newest main of the base.** We are 34 commits after its v2.1.0. Twelve more came on December 27, with better handling of pictures under little memory.
+- **More room for chats, from open work of [Jozkah](https://github.com/Jozkah).** #2274 keeps the dense matrices once instead of twice and #2279 one embedding table for all cards. By the figures there, with 8-bit attention history, that is 0.8 and 1 million tokens more. Not tried with our kernels.

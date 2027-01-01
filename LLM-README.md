@@ -1,6 +1,6 @@
 # For an agent that works on this build
 
-The engine is in `engine/`, 1CatRT with our changes on top. The first commit of this repository is 1CatRT as published, so `git diff $(git rev-list --max-parents=0 HEAD) HEAD -- engine` shows all that we changed. Upstream's own rules for the code are in `engine/AGENTS.md` and `engine/docs/contributing/`.
+The engine is in `engine/`: an open server ([whose](README.md#credits-and-licence)) with our changes on top. The first commit of this repository is that server as published, so `git diff $(git rev-list --max-parents=0 HEAD) HEAD -- engine` shows all that we changed. Upstream's own rules for the code are in `engine/AGENTS.md` and `engine/docs/contributing/`.
 
 ## The model in one paragraph
 
@@ -35,9 +35,9 @@ A value that is not allowed stops the start with a sentence. All ranks read the 
 - **The barrier between the cards orders matching blocks only.** Block 7 waits for block 7 of the other cards, not for block 8. Whatever a block writes into a slot must be read by the same block number. `test_all_to_all_turns` shows what happens otherwise; it needs one card kept full, or every block starts at once and nothing goes wrong.
 - **Memory.** `--gpu-memory-util` is a promise that the engine keeps: at the default 0.90 a tenth of every card stays unused, and with our row copies no room is left for saved chat states. Then every follow-up reads its whole chat again. The start script uses 0.96 and warns. Look for `prefix_gdn_slots` in the log.
 - **A draft may come from any law, the answer may not.** A draft is kept with chance min(1, p/q), so q must be the law it was really drawn from, and what decides about sending a round back to the host must not look at the draws. `test_word_lists_law.cpp` breaks each of these rules on purpose, 18 ways.
-- **A round that goes back to the host uses its FP16 scores**, as 1CatRT always does; the cards use FP32. At a cut-off (top-k, top-p) two nearly equal words can fall the other way. It happens when a list outgrows its 2,048 words; the log counts these rounds as `given_back`.
+- **A round that goes back to the host uses its FP16 scores**, as the server always does; the cards use FP32. At a cut-off (top-k, top-p) two nearly equal words can fall the other way. It happens when a list outgrows its 2,048 words; the log counts these rounds as `given_back`.
 - **A chunk of up to 4,096 rows takes the fast paths.** `--prefill-chunk 8192` works and leaves most of them.
-- **Greedy answers are not repeatable word for word**, already in 1CatRT: rows are grouped by what else runs, and the sums end in other last bits. Compare the scores of the first word, or bytes in a kernel test.
+- **Greedy answers are not repeatable word for word**, already in the server as published: rows are grouped by what else runs, and the sums end in other last bits. Compare the scores of the first word, or bytes in a kernel test.
 - **Power is the limit, not the clock.** At 185 W the cards run near 1,150 to 1,300 MHz of 1,530. A kernel that moves less data gains twice.
 
 ## Tests
